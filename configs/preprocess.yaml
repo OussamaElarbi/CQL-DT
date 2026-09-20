@@ -1,0 +1,20 @@
+seed: 42
+split:
+  train: 0.70
+  val: 0.15
+  test: 0.15
+  group_by: patient_nbr
+
+drop_columns: [weight, payer_code, medical_specialty]
+fill_unknown: [race, gender]
+
+exclude:
+  discharge_disposition_id: [11, 12, 13, 14, 19, 20, 21]
+  admission_type_id: [4]
+  admission_source_id: [11, 12, 13, 14]
+  age_range: [20, 90]
+min_encounters_per_patient: 2
+
+onehot_columns: [race, gender, age, diag_1, diag_2, diag_3, discharge_disposition_id, A1Cresult, max_glu_serum]
+binary_columns: [diabetesMed, change]
+scale_columns: [time_in_hospital, num_lab_procedures, num_procedures, num_medications, number_outpatient, number_emergency, number_inpatient, number_diagnoses]
