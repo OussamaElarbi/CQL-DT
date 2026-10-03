@@ -1,0 +1,17 @@
+{
+  "description": "Each medication status is encoded ordinally, then the columns of a sub-action are combined with max(). Sub-action order defines the order of the action vector (A1 x A2 x A3 x A4 x A5).",
+  "ordinal_encoding": {
+    "No": 0,
+    "Down": 1,
+    "Steady": 2,
+    "Up": 3
+  },
+  "sub_actions": [
+    { "name": "metformin",          "columns": ["metformin"] },
+    { "name": "insulin",            "columns": ["insulin"] },
+    { "name": "repaglinide",        "columns": ["repaglinide"] },
+    { "name": "sulfonylureas",      "columns": ["glimepiride", "glyburide", "glipizide"] },
+    { "name": "thiazolidinediones", "columns": ["rosiglitazone", "pioglitazone"] }
+  ],
+  "one_hot_encode_sub_actions": true
+}

@@ -1,0 +1,40 @@
+import src.preprocessing.filtering as filtering
+
+
+def preprocess_data(df, config):
+    """
+    Preprocess the data according to the provided configuration.
+
+    Args:
+        df (pd.DataFrame): The input DataFrame to preprocess.
+        config (dict): Configuration dictionary containing preprocessing parameters.
+
+    Returns:
+        pd.DataFrame: The preprocessed DataFrame.
+    """
+    # Apply filtering based on config
+    df_filtered = filtering.handle_missing_values(df)
+    df_filtered = filtering.apply_inclusion_exclusion_criteria(df_filtered, config)
+
+    return df_filtered
+
+#main method to run the preprocessing script
+if __name__ == "__main__":
+    import pandas as pd
+    import yaml
+
+    # Load configuration
+    with open("configs/preprocess.yaml", "r") as f:
+        config = yaml.safe_load(f)
+
+    # Load raw data
+    raw_data_path = "data/raw/diabetic_data.csv"  # Update with the actual path to your raw data
+    df_raw = pd.read_csv(raw_data_path, keep_default_na=False, na_values=["?"])
+
+    # Preprocess the data
+    df_preprocessed = preprocess_data(df_raw, config)
+
+    # Save the preprocessed data
+    preprocessed_data_path = "data/processed/preprocessed_data.csv"  # Update with the desired output path
+    df_preprocessed.to_csv(preprocessed_data_path, index=False)
+    print(f"Preprocessed data saved to {preprocessed_data_path}")
