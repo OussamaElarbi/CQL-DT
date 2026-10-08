@@ -1,19 +1,34 @@
+"""
+Preprocessing entry point: runs the cohort preparation phases on the raw
+diabetic readmission CSV and writes the result to data/processed/.
+
+Config is loaded from configs/preprocess.yaml.
+"""
+
 import src.preprocessing.filtering as filtering
 
 
 def preprocess_data(df, config):
     """
-    Preprocess the data according to the provided configuration.
+    Run the cohort preparation phases in order.
 
-    Args:
-        df (pd.DataFrame): The input DataFrame to preprocess.
-        config (dict): Configuration dictionary containing preprocessing parameters.
+    1. filtering.handle_missing_values (Phase 1).
+    2. filtering.apply_inclusion_exclusion_criteria (Phase 2).
 
-    Returns:
-        pd.DataFrame: The preprocessed DataFrame.
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Raw encounter-level dataframe, read from diabetic_data.csv.
+    config : dict
+        Parsed preprocess.yaml.
+
+    Returns
+    -------
+    pd.DataFrame
+        The preprocessed dataframe.
     """
     # Apply filtering based on config
-    df_filtered = filtering.handle_missing_values(df)
+    df_filtered = filtering.handle_missing_values(df, config)
     df_filtered = filtering.apply_inclusion_exclusion_criteria(df_filtered, config)
 
     return df_filtered

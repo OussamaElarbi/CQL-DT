@@ -6,15 +6,49 @@ split:
   group_by: patient_nbr
 
 drop_columns: [weight, payer_code, medical_specialty]
-fill_unknown: [race, gender]
+fill_unknown: [race, gender, diag_1, diag_2, diag_3]
 
 exclude:
   discharge_disposition_id: [11, 12, 13, 14, 19, 20, 21]
   admission_type_id: [4]
   admission_source_id: [11, 12, 13, 14]
-  age_range: [20, 90]
+  age_range: [20, 100]
 min_encounters_per_patient: 2
 
-onehot_columns: [race, gender, age, diag_1, diag_2, diag_3, discharge_disposition_id, A1Cresult, max_glu_serum]
-binary_columns: [diabetesMed, change]
-scale_columns: [time_in_hospital, num_lab_procedures, num_procedures, num_medications, number_outpatient, number_emergency, number_inpatient, number_diagnoses]
+grouping:                      # unlisted codes -> 'Other'
+  discharge_disposition_id:
+    Home: [1]
+    HomeWithServices: [6, 8]
+    Institutional: [3, 4, 5, 15, 22, 23, 24]
+    AcuteTransfer: [2, 9, 16, 17, 27, 28]
+    LeftAMA: [7]
+    Unknown: [18, 25]
+  admission_type_id:
+    Emergency: [1, 2]
+    Elective: [3]
+    Unknown: [5, 6, 8]
+  admission_source_id:
+    EmergencyRoom: [7]
+    Referral: [1, 2, 3]
+    Transfer: [4, 5, 6, 10, 18, 22, 25]
+    Unknown: [9, 17, 20]
+  diag_scheme: strack_2014     # ICD-9 grouping for diag_1..3
+
+onehot_columns: [race, gender, age, admission_type_id, admission_source_id,
+                 discharge_disposition_id, diag_1, diag_2, diag_3,
+                 A1Cresult, max_glu_serum, A1c_trend, comorbidity_trend, prev_readmission_window,
+                 prev_action1, prev_action2, prev_action3, prev_action4, prev_action5]
+scale_columns: [time_in_hospital, num_lab_procedures, num_procedures, num_medications,
+                number_outpatient, number_emergency, number_inpatient, number_diagnoses, R_k]
+
+raw_drug_columns: &raw_drugs
+  [metformin, repaglinide, nateglinide, chlorpropamide, glimepiride,
+   acetohexamide, glipizide, glyburide, tolbutamide, pioglitazone,
+   rosiglitazone, acarbose, miglitol, troglitazone, tolazamide,
+   examide, citoglipton, insulin, glyburide-metformin, glipizide-metformin,
+   glimepiride-pioglitazone, metformin-rosiglitazone, metformin-pioglitazone]
+
+state_exclude:
+  - [patient_nbr, encounter_id, readmitted, change, diabetesMed,
+     a_1, a_2, a_3, a_4, a_5, action_id]
+  - *raw_drugs
