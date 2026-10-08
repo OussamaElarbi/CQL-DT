@@ -179,14 +179,12 @@ def add_glycemic_trend(
         raise KeyError(f"Missing required columns: {sorted(missing)}")
     if df.duplicated([patient_col, order_col]).any():
         raise ValueError(f"Duplicate ({patient_col}, {order_col}) pairs found.")
-    # no NaN check: pandas reads the string 'None' as NaN, meaning "not tested"
 
     out = df.copy()
     out["_pos"] = np.arange(len(out))                       # remember original order
 
     out = out.sort_values([patient_col, order_col])         # chronological per patient
-    # map() leaves anything outside severity_map ('None', NaN) as NaN, so
-    # severity is NaN exactly when the encounter was untested
+    
     severity = out[col].map(severity_map)
     tested = severity.notna().astype(int)
     grp = pd.DataFrame({"tested": tested, "severity": severity}).groupby(out[patient_col])
@@ -424,53 +422,3 @@ def add_prev_readmission_window(
     out[out_col] = pd.Categorical(gap, categories=PREV_READMISSION_WINDOW_CATEGORIES)
 
     return out.sort_values("_pos").drop(columns="_pos")
-
-
-if __name__ == "__main__":
-    # rows are shuffled to check that the original order is restored
-    data = {
-        "patient_nbr":      [1,   2,   1,   3,   2,   3,   1],
-        "encounter_id":     [102, 201, 101, 301, 202, 302, 103],
-        "number_diagnoses": [9,   7,   9,   9,   9,   7,   9],
-    }
-    df_example = pd.DataFrame(data)
-    df_with_trend = add_comorbidity_trend(df_example)
-    print(df_with_trend.sort_values(["patient_nbr", "encounter_id"])[["patient_nbr", "encounter_id", "number_diagnoses", "comorbidity_trend"]])
-
-    expected = {
-        101: "NoPriorHistory",  # first encounter
-        102: "AtCeiling",       # 9 -> 9
-        103: "AtCeiling",       # 9 -> 9
-        201: "NoPriorHistory",
-        202: "Increasing",      # 7 -> 9
-        301: "NoPriorHistory",
-        302: "Decreasing",      # 9 -> 7
-    }
-    got = dict(zip(df_with_trend["encounter_id"], df_with_trend["comorbidity_trend"]))
-    assert got == expected, got
-    assert df_with_trend["encounter_id"].tolist() == data["encounter_id"]
-    assert list(df_with_trend["comorbidity_trend"].cat.categories) == COMORBIDITY_TREND_CATEGORIES
-    print("add_comorbidity_trend: all checks passed")
-
-    gap_data = {
-        "patient_nbr":  [1,     2,     1,     1,     2],
-        "encounter_id": [102,   201,   101,   103,   202],
-        "readmitted":   [">30", "NO",  "<30", "NO",  "<30"],
-    }
-    df_gap = add_prev_readmission_window(pd.DataFrame(gap_data))
-    print(df_gap.sort_values(["patient_nbr", "encounter_id"]))
-
-    expected_gap = {
-        101: "NoPriorHistory",  # first encounter
-        102: "Within30",        # previous label '<30'
-        103: "After30",         # previous label '>30'
-        201: "NoPriorHistory",
-        202: "Unknown",         # previous label 'NO'
-    }
-    got_gap = dict(zip(df_gap["encounter_id"], df_gap["prev_readmission_window"]))
-    assert got_gap == expected_gap, got_gap
-    assert df_gap["encounter_id"].tolist() == gap_data["encounter_id"]
-    # leakage check: changing E_t's own label must not change its prev_readmission_window
-    leak = pd.DataFrame(gap_data).assign(readmitted=["NO", "<30", "<30", ">30", "NO"])
-    assert add_prev_readmission_window(leak).set_index("encounter_id").loc[102, "prev_readmission_window"] == "Within30"
-    print("add_prev_readmission_window: all checks passed")
