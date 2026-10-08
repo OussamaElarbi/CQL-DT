@@ -36,10 +36,12 @@ grouping:                      # unlisted codes -> 'Other'
 
 onehot_columns: [race, gender, age, admission_type_id, admission_source_id,
                  discharge_disposition_id, diag_1, diag_2, diag_3,
-                 A1Cresult, max_glu_serum, A1c_trend, comorbidity_trend, prev_readmission_window,
-                 prev_action1, prev_action2, prev_action3, prev_action4, prev_action5]
+                 A1Cresult, max_glu_serum, a1c_trend, comorbidity_trend, prev_readmission_window,
+                 prev_action_metformin, prev_action_insulin, prev_action_repaglinide,
+                 prev_action_sulfonylureas, prev_action_thiazolidinediones]
 scale_columns: [time_in_hospital, num_lab_procedures, num_procedures, num_medications,
-                number_outpatient, number_emergency, number_inpatient, number_diagnoses, R_k]
+                number_outpatient, number_emergency, number_inpatient, number_diagnoses,
+                rolling_avg_time_in_hospital]
 
 raw_drug_columns: &raw_drugs
   [metformin, repaglinide, nateglinide, chlorpropamide, glimepiride,
@@ -50,5 +52,6 @@ raw_drug_columns: &raw_drugs
 
 state_exclude:
   - [patient_nbr, encounter_id, readmitted, change, diabetesMed,
-     a_1, a_2, a_3, a_4, a_5, action_id]
+     action_metformin, action_insulin, action_repaglinide,
+     action_sulfonylureas, action_thiazolidinediones, action_id]
   - *raw_drugs
