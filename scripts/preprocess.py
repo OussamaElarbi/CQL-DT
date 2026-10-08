@@ -6,6 +6,8 @@ Config is loaded from configs/preprocess.yaml.
 """
 
 import src.preprocessing.filtering as filtering
+import src.preprocessing.feature_engineering as feature_engineering
+import src.action_space as action_space
 
 
 def preprocess_data(df, config):
@@ -13,7 +15,10 @@ def preprocess_data(df, config):
     Run the cohort preparation phases in order.
 
     1. filtering.handle_missing_values (Phase 1).
-    2. filtering.apply_inclusion_exclusion_criteria (Phase 2).
+    2. filtering.drop_excluded_features (Table 3.9).
+    3. filtering.apply_inclusion_exclusion_criteria (Phase 2).
+    4. action_space.build_action_space (Eq. 3.24–3.28).
+    5. feature_engineering.add_temporal_features (Phase 3).
 
     Parameters
     ----------
@@ -29,7 +34,10 @@ def preprocess_data(df, config):
     """
     # Apply filtering based on config
     df_filtered = filtering.handle_missing_values(df, config)
+    df_filtered = filtering.drop_excluded_features(df_filtered, config)
     df_filtered = filtering.apply_inclusion_exclusion_criteria(df_filtered, config)
+    df_filtered = action_space.build_action_space(df_filtered, config)
+    df_filtered = feature_engineering.add_temporal_features(df_filtered, config)
 
     return df_filtered
 

@@ -11,32 +11,26 @@ Output column names are descriptive snake_case; thesis symbols (R_k, a_t,
 import numpy as np
 import pandas as pd
 
-from src.action_space import (
-    ACTION_LEVELS,
-    ACTION_NAMES,
-    ACTION_PREFIX,
-    PREV_ACTION_PREFIX,
-    build_action_space,
-)
+from src.action_space import ACTION_COLS, STATUS_LEVELS, build_action_space
 
 GLYCEMIC_TREND_CATEGORIES = ["NotMeasured", "Improving", "Stable", "Worsening"]
 A1C_SEVERITY = {"Norm": 1, ">7": 2, ">8": 3}
-PREV_ACTION_CATEGORIES = ["NoPriorHistory", *ACTION_LEVELS]
+PREV_ACTION_CATEGORIES = ["NoPriorHistory", *STATUS_LEVELS]
 COMORBIDITY_TREND_CATEGORIES = ["NoPriorHistory", "AtCeiling", "Increasing", "Stable", "Decreasing"]
 # readmitted label of the previous encounter -> prev_readmission_window level
 PREV_READMISSION_WINDOW_MAP = {"<30": "Within30", ">30": "After30", "NO": "Unknown"}
 PREV_READMISSION_WINDOW_CATEGORIES = ["NoPriorHistory", "Within30", "After30", "Unknown"]
 
 
-def add_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
+def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     Run every temporal feature step in order.
 
     Rows are first sorted by (patient_nbr, encounter_id), so the output is in
     chronological order per patient.
 
-    1. build_action_space -> action_<name> columns and action_id (Eq. 3.20-3.28).
-    2. add_previous_action -> prev_action_<name> columns.
+    1. build_action_space -> ACTION_COLS (Eq. 3.24-3.28).
+    2. add_previous_action -> PREV_ACTION_COLS.
     3. add_rolling_avg_time_in_hospital -> rolling_avg_time_in_hospital (R_k).
     4. add_glycemic_trend on A1Cresult -> a1c_trend.
     5. add_comorbidity_trend on number_diagnoses -> comorbidity_trend.
@@ -46,6 +40,8 @@ def add_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
     ----------
     df : pd.DataFrame
         Encounter-level dataframe, after filtering.
+    cfg : dict
+        Parsed preprocess.yaml, passed to build_action_space.
 
     Returns
     -------
@@ -54,7 +50,6 @@ def add_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
     """
     df = df.sort_values(['patient_nbr', 'encounter_id']).copy()
 
-    df = build_action_space(df)               # action_<name> + action_id (Eq. 3.20–3.28)
     df = add_previous_action(df)              # needs action_<name> from the step above
     df = add_rolling_avg_time_in_hospital(df)
     df = add_glycemic_trend(df, col='A1Cresult', out_col='a1c_trend', severity_map=A1C_SEVERITY)
@@ -239,23 +234,24 @@ def add_glycemic_trend(
 
 def add_previous_action(
     df: pd.DataFrame,
-    action_names: list[str] | None = None,
+    action_cols: list[str] | None = None,
     patient_col: str = "patient_nbr",
     order_col: str = "encounter_id",
 ) -> pd.DataFrame:
     """
     Previous encounter's sub-action levels, one column per sub-action.
 
-    prev_action_<name> at encounter t is action_<name> at the patient's
+    prev_<col> at encounter t is <col> at the patient's
     encounter t-1, or 'NoPriorHistory' at the patient's first encounter.
 
     Parameters
     ----------
     df : pd.DataFrame
         Encounter-level dataframe, after build_action_space.
-    action_names : list[str], optional
-        Sub-action names, in output order. Defaults to ACTION_NAMES. Reads
-        action_<name> and writes prev_action_<name> for each.
+    action_cols : list[str], optional
+        Sub-action columns, in output order. Defaults to ACTION_COLS
+        (action_metformin ... action_thiazolidinediones). Writes prev_<col>
+        for each (prev_action_metformin ... prev_action_thiazolidinediones).
     patient_col, order_col : str
         Patient identifier and chronological ordering columns.
 
@@ -271,10 +267,9 @@ def add_previous_action(
         If a required column is missing.
     ValueError
         If (patient_col, order_col) pairs are duplicated, or an action
-        column contains NaN or values outside ACTION_LEVELS.
+        column contains NaN or values outside STATUS_LEVELS.
     """
-    action_names = ACTION_NAMES if action_names is None else action_names
-    action_cols = [f"{ACTION_PREFIX}{name}" for name in action_names]
+    action_cols = ACTION_COLS if action_cols is None else action_cols
     _require_columns(
         df, {patient_col, order_col, *action_cols},
         hint="; run the action-space construction (Eq. 3.27) first.",
@@ -282,13 +277,13 @@ def add_previous_action(
     for col in action_cols:
         if df[col].isna().any():
             raise ValueError(f"{col} contains NaN; action-space step must fill every row.")
-        invalid = set(df[col].astype(object).unique()) - set(ACTION_LEVELS)
+        invalid = set(df[col].astype(object).unique()) - set(STATUS_LEVELS)
         if invalid:
-            raise ValueError(f"{col} has values outside {ACTION_LEVELS}: {sorted(map(str, invalid))}")
+            raise ValueError(f"{col} has values outside {STATUS_LEVELS}: {sorted(map(str, invalid))}")
 
     def fn(out, grouped):
         new_cols = {}
-        for name, col in zip(action_names, action_cols):
+        for col in action_cols:
             # cast to object so fillna can insert a label outside the input's
             # categories; the first encounter of each patient has no previous row
             prev = (
@@ -298,7 +293,7 @@ def add_previous_action(
                 .fillna("NoPriorHistory")
             )
             # fixed categories so one-hot encoding yields the same columns on any split
-            new_cols[f"{PREV_ACTION_PREFIX}{name}"] = pd.Categorical(prev, categories=PREV_ACTION_CATEGORIES)
+            new_cols[f"prev_{col}"] = pd.Categorical(prev, categories=PREV_ACTION_CATEGORIES)
         return new_cols
 
     return _per_patient(df, fn, required=action_cols,

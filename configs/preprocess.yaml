@@ -50,8 +50,47 @@ raw_drug_columns: &raw_drugs
    examide, citoglipton, insulin, glyburide-metformin, glipizide-metformin,
    glimepiride-pioglitazone, metformin-rosiglitazone, metformin-pioglitazone]
 
+drop_non_state:        # Table 3.9: describe the current encounter's medication action
+  - change
+  - diabetesMed
+
+drop_medications:      # Table 3.9 (Section 3.4.5), name: reason
+  metformin-rosiglitazone: zero_variance
+  metformin-pioglitazone: zero_variance
+  citoglipton: zero_variance
+  acetohexamide: zero_variance
+  examide: zero_variance
+  glimepiride-pioglitazone: near_zero_variance
+  troglitazone: withdrawn_from_market          # Graham et al. 2003
+  glipizide-metformin: near_zero_variance
+  miglitol: near_zero_variance
+  tolbutamide: obsolete_ada_2008
+  tolazamide: near_zero_variance
+  chlorpropamide: near_zero_variance
+  acarbose: near_zero_variance
+  nateglinide: near_zero_variance
+  glyburide-metformin: near_zero_variance
+
+# Table 3.9: kept_medications + drop_medications must equal raw_drug_columns
+kept_medications: &kept_meds
+  [metformin, insulin, repaglinide, glimepiride, glyburide,
+   glipizide, rosiglitazone, pioglitazone]
+
+action_space:                  # Eq. 3.24-3.28
+  status_levels: ["No", Down, Steady, Up]      # "No" quoted: bare No is False in YAML 1.1
+  grouping_priority: {"No": 0, Steady: 1, Down: 2, Up: 3}
+    # pi() in Eq. 3.27/3.28. Used ONLY inside the group max():
+    # any dose adjustment outranks no adjustment (Steady), and Up wins
+    # a within-class Up/Down conflict (1 encounter in the cohort).
+  sub_actions:                                 # output order
+    action_metformin: [metformin]
+    action_insulin: [insulin]
+    action_repaglinide: [repaglinide]
+    action_sulfonylureas: [glimepiride, glyburide, glipizide]
+    action_thiazolidinediones: [rosiglitazone, pioglitazone]
+
 state_exclude:
-  - [patient_nbr, encounter_id, readmitted, change, diabetesMed,
+  - [patient_nbr, encounter_id, readmitted,
      action_metformin, action_insulin, action_repaglinide,
-     action_sulfonylureas, action_thiazolidinediones, action_id]
-  - *raw_drugs
+     action_sulfonylureas, action_thiazolidinediones]
+  # kept_medications not listed: build_action_space drops them

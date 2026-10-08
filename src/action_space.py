@@ -1,100 +1,148 @@
 """
-Action space construction for the diabetic readmission dataset (Thesis Eq. 3.20-3.28).
+Action space construction for the diabetic readmission dataset (Thesis Eq. 3.24-3.28).
 
-Each encounter's medication changes are grouped into five sub-actions
-(a_1..a_5 in the thesis), stored as the action_<name> columns and combined
-into one discrete action_id. Thesis symbols stay in the thesis; column
-names are derived from ACTION_NAMES.
+Each encounter's medication statuses are grouped into five sub-actions
+(a_1..a_5 in the thesis), stored as the action_<name> columns. The output
+is status LABELS only; numeric encoding happens in a later phase.
+
+Config is loaded from configs/preprocess.yaml (the 'action_space' key).
 """
 
-import numpy as np
 import pandas as pd
 
-RANK = {"No": 0, "Down": 1, "Steady": 2, "Up": 3}
-LABEL = {v: k for k, v in RANK.items()}
-ACTION_LEVELS = list(RANK)                                  # ordered by rank
-
-# sub-action name -> source drug columns; groups with >1 drug collapse via
-# max rank. This is the single definition of the sub-action names: dict order
-# is a_1..a_5 (thesis) and the base-4 digit order of action_id.
-SUB_ACTION_DRUGS = {
-    "metformin": ["metformin"],                                         # a_1
-    "insulin": ["insulin"],                                             # a_2
-    "repaglinide": ["repaglinide"],                                     # a_3
-    "sulfonylureas": ["glimepiride", "glyburide", "glipizide"],         # a_4
-    "thiazolidinediones": ["rosiglitazone", "pioglitazone"],            # a_5
-}
-ACTION_NAMES = list(SUB_ACTION_DRUGS)
-ACTION_PREFIX = "action_"
-PREV_ACTION_PREFIX = "prev_action_"
-ACTION_COLS = [f"{ACTION_PREFIX}{name}" for name in ACTION_NAMES]
-PREV_ACTION_COLS = [f"{PREV_ACTION_PREFIX}{name}" for name in ACTION_NAMES]
-N_ACTIONS = len(RANK) ** len(SUB_ACTION_DRUGS)              # 4**5 = 1024
+# Mirrors cfg['action_space']; tests check the two stay in sync. Used by
+# feature engineering, which needs the names before any cfg is passed.
+STATUS_LEVELS = ["No", "Down", "Steady", "Up"]
+ACTION_COLS = [
+    "action_metformin",                 # a_1
+    "action_insulin",                   # a_2
+    "action_repaglinide",               # a_3
+    "action_sulfonylureas",             # a_4
+    "action_thiazolidinediones",        # a_5
+]
+PREV_ACTION_COLS = [f"prev_{col}" for col in ACTION_COLS]
 
 
-def build_action_space(
-    df: pd.DataFrame,
-    sub_action_drugs: dict[str, list[str]] | None = None,
-    out_col: str = "action_id",
-) -> pd.DataFrame:
+def _validate_drugs(df: pd.DataFrame, cfg: dict) -> None:
+    """Raise ValueError if a drug column is missing or holds values outside status_levels."""
+    acfg = cfg['action_space']
+    drug_cols = [d for drugs in acfg['sub_actions'].values() for d in drugs]
+    missing = set(drug_cols) - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing required drug columns: {sorted(missing)}")
+    for col in drug_cols:
+        if df[col].isna().any():
+            raise ValueError(f"{col} contains NaN.")
+        invalid = set(df[col].astype(object).unique()) - set(acfg['status_levels'])
+        if invalid:
+            raise ValueError(f"{col} has values outside {acfg['status_levels']}: {sorted(map(str, invalid))}")
+
+
+def build_action_space(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
-    Build the grouped sub-action columns and the joint action_id (Eq. 3.20-3.28).
+    Build the five grouped sub-action columns (Eq. 3.24-3.28).
 
-    One column action_<name> is added per sub-action in sub_action_drugs
-    (a_1..a_5 in the thesis map to ACTION_COLS, in order).
+    - Single-drug sub-actions copy the drug's status label.
+    - Drug-class sub-actions (sulfonylureas, thiazolidinediones) take the
+      status of the drug with the highest grouping_priority, pi() in
+      Eq. 3.27/3.28: No (0) < Steady (1) < Down (2) < Up (3).
 
-    - Each sub-action takes one level from ACTION_LEVELS, ordered by RANK
-      ('No' < 'Down' < 'Steady' < 'Up').
-    - Sub-actions covering more than one drug (sulfonylureas, TZDs) take the
-      highest-ranked level across their drugs.
-    - action_id encodes the sub-actions as a base-4 number, in
-      sub_action_drugs order, with the first (a_1, metformin) as the least
-      significant digit; with the default grouping this gives
-      N_ACTIONS = 4**5 = 1024 joint actions.
+    The priority differs from the plain ordinal dose scale
+    (No < Down < Steady < Up) on purpose. Under the ordinal max, one drug
+    held Steady masks another drug of the same class being titrated Down,
+    and the class reads as unchanged. The sub-action should record whether
+    the clinician adjusted the class, so any adjustment (Down or Up)
+    outranks no adjustment (Steady). Up wins a within-class Up/Down
+    conflict. pi() is used only inside the group max; the output keeps the
+    ordinal status_levels as its categories.
+
+    Raw medication statuses are fully represented by the action_* columns
+    (and later prev_action_*). They are dropped here, by the only function
+    that consumes them, so they cannot reach the state or the encoder.
+    No joint action id or numeric column is created.
 
     Parameters
     ----------
     df : pd.DataFrame
         Encounter-level dataframe containing every drug column listed in
-        sub_action_drugs, with values in ACTION_LEVELS.
-    sub_action_drugs : dict[str, list[str]], optional
-        Sub-action name -> source drug columns. Defaults to SUB_ACTION_DRUGS.
-        Output columns are named action_<name>.
-    out_col : str, default 'action_id'
-        Name of the joint action column.
+        cfg['action_space']['sub_actions'], with values in status_levels.
+    cfg : dict
+        Parsed preprocess.yaml, with an 'action_space' key holding
+        'status_levels', 'grouping_priority' and 'sub_actions', and a
+        'kept_medications' key listing the raw drug columns to drop.
 
     Returns
     -------
     pd.DataFrame
-        Copy of df with one categorical action_<name> column per sub-action
-        and an int64 out_col column.
+        Copy of df with the 8 raw medication columns
+        (cfg['kept_medications']) removed and the 5 categorical action_*
+        columns added, in cfg['action_space']['sub_actions'] order, over
+        status_levels.
 
     Raises
     ------
-    KeyError
-        If any drug column is missing from df.
     ValueError
-        If a drug column has values outside ACTION_LEVELS (including NaN).
+        If a drug column is missing, contains NaN, or has values outside
+        status_levels.
     """
-    sub_action_drugs = SUB_ACTION_DRUGS if sub_action_drugs is None else sub_action_drugs
-    drug_cols = [c for cols in sub_action_drugs.values() for c in cols]
-    missing = set(drug_cols) - set(df.columns)
-    if missing:
-        raise KeyError(f"Missing required drug columns: {sorted(missing)}")
-    for col in drug_cols:
-        # NaN is not a RANK key, so it is reported here too
-        invalid = set(df[col].astype(object).unique()) - set(RANK)
-        if invalid:
-            raise ValueError(f"{col} has values outside {ACTION_LEVELS}: {sorted(map(str, invalid))}")
+    _validate_drugs(df, cfg)
+    acfg = cfg['action_space']
+    priority = acfg['grouping_priority']
+    label = {p: status for status, p in priority.items()}
 
     out = df.copy()
-    action_id = np.zeros(len(out), dtype=np.int64)
     # computed per encounter E_t, no lag, so row order is irrelevant
-    for j, (name, cols) in enumerate(sub_action_drugs.items()):
-        rank = out[cols].apply(lambda s: s.astype(object).map(RANK)).max(axis=1).astype(int)
-        # fixed categories so one-hot encoding yields the same columns on any split
-        out[f"{ACTION_PREFIX}{name}"] = pd.Categorical(rank.map(LABEL), categories=ACTION_LEVELS)
-        action_id += rank.to_numpy() * len(RANK) ** j       # base-4 digit j (first sub-action least significant)
-    out[out_col] = action_id
+    for col, drugs in acfg['sub_actions'].items():
+        if len(drugs) == 1:
+            status = out[drugs[0]].astype(object)
+        else:
+            status = out[drugs].apply(lambda s: s.astype(object).map(priority)).max(axis=1).map(label)
+        # fixed categories so later encoding yields the same columns on any split
+        out[col] = pd.Categorical(status, categories=acfg['status_levels'])
+    # raw statuses now live in action_*; dropping them here keeps them out
+    # of the state and the encoder
+    return out.drop(columns=cfg['kept_medications'])
 
-    return out
+
+def report_grouping_conflicts(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    Print, per drug-class sub-action, how often the grouping rule matters.
+
+    - down_masked_by_steady: a Down and a Steady (and no Up) in the same
+      encounter. A plain ordinal max returns Steady; grouping_priority
+      keeps Down.
+    - up_and_down: an Up and a Down in the same encounter, resolved as Up.
+
+    df is not modified.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe with the raw drug columns.
+    cfg : dict
+        Parsed preprocess.yaml, with an 'action_space' key.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per multi-drug sub-action, columns down_masked_by_steady
+        and up_and_down.
+
+    Raises
+    ------
+    ValueError
+        As for build_action_space.
+    """
+    _validate_drugs(df, cfg)
+    rows = {}
+    for col, drugs in cfg['action_space']['sub_actions'].items():
+        if len(drugs) == 1:
+            continue
+        has = {s: df[drugs].eq(s).any(axis=1) for s in ("Down", "Steady", "Up")}
+        rows[col] = {
+            "down_masked_by_steady": int((has["Down"] & has["Steady"] & ~has["Up"]).sum()),
+            "up_and_down": int((has["Up"] & has["Down"]).sum()),
+        }
+    counts = pd.DataFrame.from_dict(rows, orient="index")
+    print(f"Within-class grouping conflicts (encounters):\n{counts.to_string()}")
+    return counts
