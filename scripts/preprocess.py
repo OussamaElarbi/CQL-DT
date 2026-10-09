@@ -1,24 +1,42 @@
 """
-Preprocessing entry point: runs the cohort preparation phases on the raw
-diabetic readmission CSV and writes the result to data/processed/.
+Preprocessing entry point: runs every preprocessing phase on the raw
+diabetic readmission CSV and writes the train, val and test splits to
+data/processed/{train,val,test}/.
 
 Config is loaded from configs/preprocess.yaml.
 """
 
+from pathlib import Path
+
 import src.preprocessing.filtering as filtering
 import src.preprocessing.feature_engineering as feature_engineering
+import src.preprocessing.splitting as splitting
+import src.preprocessing.encoding as encoding
+import src.preprocessing.scaling as scaling
+import src.preprocessing.validation as validation
 import src.action_space as action_space
+import src.state_space as state_space
 
 
 def preprocess_data(df, config):
     """
-    Run the cohort preparation phases in order.
+    Run every preprocessing phase in order.
 
     1. filtering.handle_missing_values (Phase 1).
-    2. filtering.drop_excluded_features (Table 3.9).
-    3. filtering.apply_inclusion_exclusion_criteria (Phase 2).
-    4. action_space.build_action_space (Eq. 3.24–3.28).
-    5. feature_engineering.add_temporal_features (Phase 3).
+    2. state_space.drop_non_state_columns (change, diabetesMed, num_medications).
+    3. action_space.drop_excluded_medications (Table 3.9).
+    4. filtering.apply_inclusion_exclusion_criteria (Phase 2).
+    5. action_space.build_action_space (Eq. 3.24–3.28).
+    6. feature_engineering.add_temporal_features (Phase 3).
+    7. splitting.split_by_patient (Phase 4).
+    8. encoding.apply_grouping, onehot_encode_state, encode_actions (Phase 5).
+    9. scaling.fit_scaler on train, scale_features on every split (Phase 6).
+    10. validation.check_final_splits.
+
+    Only the scaler is fit, on train only. Grouping and one-hot encoding use
+    fixed category lists, so the same function is applied to every split.
+    Step 7 also writes the split patient IDs to config['processed_dir'], and
+    step 9 the fitted scaler to config['scaler_path'].
 
     Parameters
     ----------
@@ -29,17 +47,69 @@ def preprocess_data(df, config):
 
     Returns
     -------
-    pd.DataFrame
-        The preprocessed dataframe.
+    dict[str, pd.DataFrame]
+        'train', 'val' and 'test' splits, with identical columns.
+    list[str]
+        State feature names: one-hot names, then config['scale_columns'].
+    list[str]
+        The 20 action indicator names.
     """
-    # Apply filtering based on config
+    # Phases 1-3 - cohort preparation
     df_filtered = filtering.handle_missing_values(df, config)
-    df_filtered = filtering.drop_excluded_features(df_filtered, config)
+    df_filtered = state_space.drop_non_state_columns(df_filtered, config)
+    df_filtered = action_space.drop_excluded_medications(df_filtered, config)
     df_filtered = filtering.apply_inclusion_exclusion_criteria(df_filtered, config)
     df_filtered = action_space.build_action_space(df_filtered, config)
     df_filtered = feature_engineering.add_temporal_features(df_filtered, config)
 
-    return df_filtered
+    # Phase 4 - split
+    train, val, test = splitting.split_by_patient(df_filtered, config)
+
+    # Phase 5 - encoding (no fit step; same function on every split)
+    train, val, test = (encoding.apply_grouping(d, config) for d in (train, val, test))
+
+    state_space.get_state_columns(train, config)        # guard on raw names
+    action_space.get_action_columns(train, config)      # guard on raw names
+
+    (train, onehot_cols), (val, _), (test, _) = (
+        encoding.onehot_encode_state(d, config) for d in (train, val, test))
+    (train, action_cols), (val, _), (test, _) = (
+        encoding.encode_actions(d, config) for d in (train, val, test))
+
+    # Phase 6 - scaling (fit on train only)
+    scaler = scaling.fit_scaler(train, config)
+    train, val, test = (scaling.scale_features(d, scaler, config) for d in (train, val, test))
+
+    state_cols = onehot_cols + config['scale_columns']
+    splits = {'train': train, 'val': val, 'test': test}
+    validation.check_final_splits(splits, state_cols, action_cols, config)
+    return splits, state_cols, action_cols
+
+
+def export_splits(splits, config):
+    """
+    Write each split to <processed_dir>/<name>/<name>.csv.
+
+    Parameters
+    ----------
+    splits : dict[str, pd.DataFrame]
+        Output of preprocess_data.
+    config : dict
+        Parsed preprocess.yaml, with a 'processed_dir' key.
+
+    Returns
+    -------
+    dict[str, Path]
+        Split name -> written file.
+    """
+    paths = {}
+    for name, split in splits.items():
+        path = Path(config['processed_dir']) / name / f"{name}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        split.to_csv(path, index=False)
+        paths[name] = path
+    return paths
+
 
 #main method to run the preprocessing script
 if __name__ == "__main__":
@@ -52,12 +122,11 @@ if __name__ == "__main__":
 
     # Load raw data
     raw_data_path = "data/raw/diabetic_data.csv"  # Update with the actual path to your raw data
-    df_raw = pd.read_csv(raw_data_path, keep_default_na=False, na_values=["?"])
+    df_raw = pd.read_csv(raw_data_path, keep_default_na=False, na_values=["?"], low_memory=False)
 
-    # Preprocess the data
-    df_preprocessed = preprocess_data(df_raw, config)
+    # Preprocess the data (Phases 1-6)
+    splits, state_cols, action_cols = preprocess_data(df_raw, config)
 
-    # Save the preprocessed data
-    preprocessed_data_path = "data/processed/preprocessed_data.csv"  # Update with the desired output path
-    df_preprocessed.to_csv(preprocessed_data_path, index=False)
-    print(f"Preprocessed data saved to {preprocessed_data_path}")
+    # Save the train, val and test splits
+    for name, path in export_splits(splits, config).items():
+        print(f"{name} split saved to {path} ({len(splits[name])} rows)")

@@ -10,8 +10,7 @@ Config is loaded from configs/preprocess.yaml (the 'action_space' key).
 
 import pandas as pd
 
-# Mirrors cfg['action_space']; tests check the two stay in sync. Used by
-# feature engineering, which needs the names before any cfg is passed.
+# Mirrors cfg['action_space']; Used by feature engineering, which needs the names before any cfg is passed.
 STATUS_LEVELS = ["No", "Down", "Steady", "Up"]
 ACTION_COLS = [
     "action_metformin",                 # a_1
@@ -21,6 +20,73 @@ ACTION_COLS = [
     "action_thiazolidinediones",        # a_5
 ]
 PREV_ACTION_COLS = [f"prev_{col}" for col in ACTION_COLS]
+
+
+def drop_excluded_medications(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    Drop the medications excluded by Section 3.4.5, Table 3.9.
+
+    Table 3.9 medications (cfg['drop_medications'], name -> reason) have
+    zero or near-zero variance (< 1% of encounters with any non-'No'
+    value), were withdrawn from the market (troglitazone, Graham et al.
+    2003) or are obsolete under ADA 2008 (tolbutamide). They give the agent
+    no learnable signal and would inflate the action space.
+
+    The state-only drops (change, diabetesMed) live in
+    `src.state_space.drop_non_state_columns`.
+
+    cfg['kept_medications'] and the keys of cfg['drop_medications'] must
+    partition cfg['raw_drug_columns'] exactly (23 names, no overlap, none
+    missing), so every raw drug column is either kept or dropped on purpose.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe, after `handle_missing_values`.
+    cfg : dict
+        Parsed preprocess.yaml, with 'drop_medications', 'kept_medications'
+        and 'raw_drug_columns' keys.
+
+    Returns
+    -------
+    pd.DataFrame
+        Copy of df without the dropped medication columns.
+
+    Raises
+    ------
+    ValueError
+        If kept_medications and drop_medications do not partition
+        raw_drug_columns.
+    KeyError
+        If any column to drop is missing from df.
+    """
+    raw = cfg['raw_drug_columns']
+    kept = cfg['kept_medications']
+    dropped = list(cfg['drop_medications'])
+
+    problems = []
+    for name, cols in [('raw_drug_columns', raw), ('kept_medications', kept)]:
+        dupes = sorted({c for c in cols if cols.count(c) > 1})
+        if dupes:
+            problems.append(f"duplicates in {name}: {dupes}")
+    overlap = sorted(set(kept) & set(dropped))
+    if overlap:
+        problems.append(f"in both kept_medications and drop_medications: {overlap}")
+    unclassified = sorted(set(raw) - set(kept) - set(dropped))
+    if unclassified:
+        problems.append(f"in raw_drug_columns but neither kept nor dropped: {unclassified}")
+    unknown = sorted((set(kept) | set(dropped)) - set(raw))
+    if unknown:
+        problems.append(f"kept/dropped but not in raw_drug_columns: {unknown}")
+    if problems:
+        raise ValueError("Medication config mismatch: " + "; ".join(problems))
+
+    # Table 3.9: zero/near-zero variance, withdrawn, obsolete
+    missing = set(dropped) - set(df.columns)
+    if missing:
+        raise KeyError(f"Columns to drop missing from df: {sorted(missing)}")
+
+    return df.drop(columns=dropped)
 
 
 def _validate_drugs(df: pd.DataFrame, cfg: dict) -> None:
@@ -102,6 +168,60 @@ def build_action_space(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     # raw statuses now live in action_*; dropping them here keeps them out
     # of the state and the encoder
     return out.drop(columns=cfg['kept_medications'])
+
+
+def get_action_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
+    """
+    Columns that make up the action a_t (Eq. 3.20-3.28), in sub-action order.
+
+    The five action_<name> columns (a_1..a_5) are the clinician's decision at
+    encounter E_t. Raises if any of them is configured as a state feature,
+    since the state must not contain the action it is used to choose.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe after build_action_space.
+    cfg : dict
+        Parsed preprocess.yaml, with an 'action_space' key ('sub_actions',
+        'status_levels') and 'onehot_columns' and 'scale_columns' keys.
+
+    Returns
+    -------
+    list[str]
+        The keys of cfg['action_space']['sub_actions'], i.e. ACTION_COLS.
+
+    Raises
+    ------
+    KeyError
+        If any action column is missing from df.
+    ValueError
+        If the configured sub-actions differ from ACTION_COLS, an action
+        column is configured as a state feature, or an action column holds
+        NaN or values outside status_levels.
+    """
+    acfg = cfg['action_space']
+    wanted = list(acfg['sub_actions'])
+
+    if wanted != ACTION_COLS:
+        raise ValueError(f"cfg sub_actions {wanted} differ from ACTION_COLS {ACTION_COLS}.")
+
+    missing = set(wanted) - set(df.columns)
+    if missing:
+        raise KeyError(f"Action columns missing from df: {sorted(missing)}")
+
+    leaked = set(wanted) & set(cfg['onehot_columns'] + cfg['scale_columns'])
+    if leaked:
+        raise ValueError(f"Action columns configured as state features: {sorted(leaked)}")
+
+    for col in wanted:
+        if df[col].isna().any():
+            raise ValueError(f"{col} contains NaN.")
+        invalid = set(df[col].astype(object).unique()) - set(acfg['status_levels'])
+        if invalid:
+            raise ValueError(f"{col} has values outside {acfg['status_levels']}: {sorted(map(str, invalid))}")
+
+    return wanted
 
 
 def report_grouping_conflicts(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
