@@ -26,22 +26,23 @@ grouping:                      # Phase 5 (src/preprocessing/encoding.py)
     LeftAMA: [7]
     Unknown: [18, 25]
   admission_type_id:
-    Emergency: [1, 2]
+    Emergency: [1, 2, 7]          # 7 = Trauma Center: urgent admission (merged, D5)
     Elective: [3]
-    Other: [7]
     Unknown: [5, 6, 8]
   admission_source_id:
     EmergencyRoom: [7]
     Referral: [1, 2, 3]
     Transfer: [4, 5, 6, 10, 18, 22, 25]
-    Unknown: [9, 17, 20]
+    Unknown: [9, 15, 17, 20, 21]  # 15 Not Available, 21 Unknown/Invalid: listed for clarity
+                                  # (absent from the raw data); unlisted codes, e.g.
+                                  # 8 Court/Law Enforcement, -> fallback
   diag_scheme: strack_2014     # ICD-9 grouping (Strack et al. 2014) for diag_columns
   diag_columns: [diag_1, diag_2, diag_3]
 
 grouping_fallback:             # label for codes not listed above, and for missing codes
   discharge_disposition_id: Unknown
   admission_type_id: Unknown
-  admission_source_id: Other
+  admission_source_id: Unknown     # was Other (D5: 4 train rows)
 
 categories:                    # fixed one-hot levels for the ungrouped raw columns
   race: [Caucasian, AfricanAmerican, Hispanic, Asian, Other, Unknown]
