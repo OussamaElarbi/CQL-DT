@@ -11,7 +11,7 @@ Output column names are descriptive snake_case; thesis symbols (R_k, a_t,
 import numpy as np
 import pandas as pd
 
-from src.action_space import ACTION_COLS, STATUS_LEVELS, build_action_space
+from src.action_space import ACTION_COLS, STATUS_LEVELS
 
 GLYCEMIC_TREND_CATEGORIES = ["NotMeasured", "Improving", "Stable", "Worsening"]
 A1C_SEVERITY = {"Norm": 1, ">7": 2, ">8": 3}
@@ -27,21 +27,23 @@ def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     Run every temporal feature step in order.
 
     Rows are first sorted by (patient_nbr, encounter_id), so the output is in
-    chronological order per patient.
+    chronological order per patient. Input must already contain ACTION_COLS:
+    build_action_space (Eq. 3.24-3.28) is called in scripts/preprocess.py,
+    not here.
 
-    1. build_action_space -> ACTION_COLS (Eq. 3.24-3.28).
-    2. add_previous_action -> PREV_ACTION_COLS.
-    3. add_rolling_avg_time_in_hospital -> rolling_avg_time_in_hospital (R_k).
-    4. add_glycemic_trend on A1Cresult -> a1c_trend.
-    5. add_comorbidity_trend on number_diagnoses -> comorbidity_trend.
-    6. add_prev_readmission_window on readmitted -> prev_readmission_window.
+    1. add_previous_action -> PREV_ACTION_COLS.
+    2. add_rolling_avg_time_in_hospital -> rolling_avg_time_in_hospital (R_k).
+    3. add_glycemic_trend on A1Cresult -> a1c_trend.
+    4. add_comorbidity_trend on number_diagnoses -> comorbidity_trend.
+    5. add_prev_readmission_window on readmitted -> prev_readmission_window.
 
     Parameters
     ----------
     df : pd.DataFrame
-        Encounter-level dataframe, after filtering.
+        Encounter-level dataframe, after filtering and build_action_space.
     cfg : dict
-        Parsed preprocess.yaml, passed to build_action_space.
+        Parsed preprocess.yaml. Not used by the current steps; kept so every
+        pipeline step has the same (df, cfg) signature.
 
     Returns
     -------

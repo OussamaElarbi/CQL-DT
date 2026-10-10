@@ -22,6 +22,10 @@ def handle_missing_values(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
       imputed. Each is missing ('?') in a large majority of rows in the raw
       data, past any reasonable imputation threshold.
 
+    scripts/preprocess.py reads the raw CSV with read_csv(na_values=['?']),
+    so '?' already arrives as NaN and is caught by fillna. The '?' replace
+    covers callers that load the CSV differently.
+
     Parameters
     ----------
     df : pd.DataFrame
@@ -69,8 +73,8 @@ def apply_inclusion_exclusion_criteria(df: pd.DataFrame, cfg: dict) -> pd.DataFr
     df : pd.DataFrame
         Encounter-level dataframe, after `handle_missing_values`.
     cfg : dict
-        Parsed preprocess.yaml, with 'exclude', 'age_range' and
-        'min_encounters_per_patient' keys.
+        Parsed preprocess.yaml, with 'exclude' (including exclude.age_range)
+        and 'min_encounters_per_patient' keys.
 
     Returns
     -------

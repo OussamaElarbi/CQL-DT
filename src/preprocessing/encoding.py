@@ -3,7 +3,10 @@ Categorical encoding of the state and the action (Phase 5).
 
 Nothing here is fit on the data. Admission/discharge codes are grouped with
 the config maps, diagnoses with the Strack et al. (2014) ICD-9 scheme, and
-every one-hot column uses a category list fixed in advance. The same
+every one-hot column uses a category list fixed in advance. The admission
+groups follow the merged config from diagnostic D5: type 7 (Trauma Center)
+is Emergency, and unlisted admission sources fall back to Unknown, so
+neither column has an Other level. The same
 functions are applied to every split, so all splits get identical columns,
 including a column for each level that is absent from a split.
 
