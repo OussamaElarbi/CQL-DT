@@ -4,12 +4,17 @@ Train-set diagnostics for the open design questions (D1-D6).
 Reports numbers only: nothing here changes the data, the config or the
 pipeline. The decisions are made from the output.
 
-- D1 joint-action coverage -> flat vs factored action, masking threshold n.
-- D2 dependence between sub-actions -> additivity of a factored Q.
+- D1 joint-action coverage -> flat vs factored action; support profile
+  (descriptive: support filtering is handled by the behavioural-deviation
+  constraint, Eq. 3.47-3.48, not by a count threshold).
+- D2 association between sub-actions (descriptive: co-prescription only,
+  it does not test outcome additivity).
 - D3 marginal action imbalance -> CQL alpha range, minority sampling.
-- D4 outcome balance across splits -> stratified split needed?
+- D4 outcome balance across splits -> stratified split needed? (two-
+  proportion z-test on the patient-level <30 share).
 - D5 sparse one-hot state columns -> levels to remove or merge.
-- D6 trajectory length and transition count -> H_i, replay buffer size.
+- D6 trajectory length and transition count (sliding window, Eq. 3.37)
+  -> replay buffer size.
 
 Every statistic is computed on the train split, except D4, which compares
 the three splits. Each function returns its result and writes it to
@@ -27,18 +32,16 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import chi2_contingency
+from scipy.stats import chi2_contingency, norm
 
 # decision-rule thresholds (train_diagnostics_spec.md)
 COVERAGE_LEVELS = (0.95, 0.99)          # D1: K95, K99
 FLAT_K99_MAX = 200                      # D1: K99 <= ~200 -> flat joint action
-MASK_THRESHOLDS = (5, 10, 20, 50)       # D1: candidate masking thresholds n
-MASK_MIN_COVERAGE = 0.98                # D1: smallest n with coverage_ge_n >= this
-DEPENDENCE_V = 0.1                      # D2: Cramér's V >= this -> dependent
+SUPPORT_LEVELS = (5, 10, 20, 50)        # D1: support profile, joint actions seen >= n times
 RARE_CHANGE_SHARE = 0.01                # D3: Down + Up share below this is flagged
-STRATIFY_MAX_GAP = 0.01                 # D4: < 1 percentage point -> no stratification
+STRATIFY_ALPHA = 0.05                   # D4: any p < this -> consider stratifying
 RARE_PREVALENCE = 0.001                 # D5: 0 < prevalence < this -> rare
-HORIZON_CAP = 3                         # D6: H_i = min(T_i, 3)
+HORIZON = 3                             # D6: sliding-window horizon H (Eq. 3.37)
 THESIS_REPLAY_BUFFER = 30_263           # D6: thesis Table 3.16
 
 READMITTED_LEVELS = ["NO", ">30", "<30"]
@@ -115,8 +118,9 @@ def joint_action_coverage(train: pd.DataFrame, cfg: dict) -> dict:
         n_rows; n_possible (levels ** sub-actions); n_distinct; K95 and K99
         (number of most frequent joint actions reaching 95% / 99% of rows);
         n_singletons (observed once); by_threshold: for each n in
-        MASK_THRESHOLDS, n_actions_ge_n and coverage_ge_n (share of rows
-        whose joint action is observed at least n times).
+        SUPPORT_LEVELS, n_actions_ge_n and coverage_ge_n (share of rows
+        whose joint action is observed at least n times). by_threshold
+        describes the support of the data; it is not a masking rule.
     """
     acfg = cfg['action_space']
     cols = list(acfg['sub_actions'])
@@ -144,7 +148,7 @@ def joint_action_coverage(train: pd.DataFrame, cfg: dict) -> dict:
                 "n_actions_ge_n": int((counts >= n).sum()),
                 "coverage_ge_n": float(counts[counts >= n].sum() / total),
             }
-            for n in MASK_THRESHOLDS
+            for n in SUPPORT_LEVELS
         },
     }
     _write_json(result, out / "D1_joint_action_coverage.json")
@@ -153,7 +157,11 @@ def joint_action_coverage(train: pd.DataFrame, cfg: dict) -> dict:
 
 def subaction_dependence(train: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
-    D2: Cramér's V for every pair of sub-actions.
+    D2: Cramér's V for every pair of sub-actions (descriptive).
+
+    V measures co-prescription association between two sub-actions. It does
+    not test whether their effects on the outcome are additive, so it does
+    not decide flat vs factored Q.
 
     V = sqrt(chi2 / (N * (min(r, c) - 1))) on the crosstab of the two
     sub-actions, after dropping all-zero rows and columns. chi2 is
@@ -215,12 +223,18 @@ def readmission_by_split(train: pd.DataFrame, val: pd.DataFrame, test: pd.DataFr
     """
     D4: readmitted distribution per split, at encounter and patient level.
 
+    patient_any_<30 of val and test is compared with train by a two-sided
+    two-proportion z-test over patients (_two_proportion_z). The
+    encounter-level shares are descriptive only: encounters are clustered
+    within patients, so they are not independent observations.
+
     Returns
     -------
     pd.DataFrame
         One row per split: encounters, patients, the encounter-level shares
-        of NO, >30 and <30 (enc_<level>), and patient_any_<30, the share of
-        patients with at least one <30 encounter. Written to
+        of NO, >30 and <30 (enc_<level>), patient_any_<30 (the share of
+        patients with at least one <30 encounter), and z_vs_train /
+        p_vs_train for val and test (NaN for train). Written to
         D4_readmission_by_split.csv.
     """
     group_by = cfg['split']['group_by']
@@ -236,8 +250,22 @@ def readmission_by_split(train: pd.DataFrame, val: pd.DataFrame, test: pd.DataFr
         }
     result = pd.DataFrame.from_dict(rows, orient="index")
     result.index.name = "split"
+
+    share, n = result["patient_any_<30"], result["patients"]
+    result["z_vs_train"] = result["p_vs_train"] = np.nan
+    for name in ("val", "test"):
+        z, p_value = _two_proportion_z(share["train"], n["train"], share[name], n[name])
+        result.loc[name, ["z_vs_train", "p_vs_train"]] = [z, p_value]
     result.to_csv(_out_dir(cfg) / "D4_readmission_by_split.csv")
     return result
+
+
+def _two_proportion_z(p1: float, n1: int, p2: float, n2: int) -> tuple[float, float]:
+    """Two-sided two-proportion z-test with pooled proportion; returns (z, p_value)."""
+    pooled = (p1 * n1 + p2 * n2) / (n1 + n2)
+    se = np.sqrt(pooled * (1 - pooled) * (1 / n1 + 1 / n2))
+    z = (p1 - p2) / se
+    return float(z), float(2 * norm.sf(abs(z)))
 
 
 def sparse_onehot_columns(train: pd.DataFrame, cfg: dict) -> pd.DataFrame:
@@ -269,17 +297,21 @@ def sparse_onehot_columns(train: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 def trajectory_stats(train: pd.DataFrame, cfg: dict) -> dict:
     """
-    D6: encounters per patient (T_i), horizon H_i and transition count.
+    D6: encounters per patient (T_i) and transition count.
 
-    No transition builder exists yet, so n_transitions is the provisional
-    sum of (H_i - 1) with H_i = min(T_i, HORIZON_CAP). The uncapped sum of
-    (T_i - 1) is reported next to it for reference.
+    n_transitions_sliding_window follows thesis Eq. 3.37 with horizon
+    H = HORIZON (3): a window of H consecutive encounters slides over each
+    trajectory and contributes H - 1 transitions, so a patient with
+    T_i >= H gives (T_i - H + 1) * (H - 1) transitions and a patient with
+    T_i = 2 gives 1. n_transitions_unique = sum of (T_i - 1) counts each
+    consecutive pair once. matches_thesis compares the sliding-window count
+    with the replay buffer size in Table 3.16.
 
     Returns
     -------
     dict
-        n_patients, n_encounters, T_describe, T_distribution,
-        H_distribution, n_transitions (+ label), n_transitions_uncapped,
+        n_patients, n_encounters, T_describe, T_distribution, horizon,
+        n_transitions_sliding_window, n_transitions_unique,
         thesis_replay_buffer and matches_thesis. Written to
         D6_trajectory_stats.json.
 
@@ -293,21 +325,20 @@ def trajectory_stats(train: pd.DataFrame, cfg: dict) -> dict:
     if T.min() < cfg['min_encounters_per_patient']:
         raise ValueError(f"A patient has {T.min()} encounters, below "
                          f"min_encounters_per_patient={cfg['min_encounters_per_patient']}.")
-    H = T.clip(upper=HORIZON_CAP)
-    n_transitions = int((H - 1).sum())
+    # Eq. 3.37: T_i >= H -> (T_i - H + 1) windows x (H - 1) transitions; shorter -> T_i - 1
+    per_patient = np.where(T >= HORIZON, (T - HORIZON + 1) * (HORIZON - 1), T - 1)
+    n_sliding = int(per_patient.sum())
 
     result = {
         "n_patients": int(len(T)),
         "n_encounters": int(T.sum()),
         "T_describe": {k: float(v) for k, v in T.describe().items()},
         "T_distribution": {str(k): int(v) for k, v in T.value_counts().sort_index().items()},
-        "H_cap": HORIZON_CAP,
-        "H_distribution": {str(k): int(v) for k, v in H.value_counts().sort_index().items()},
-        "n_transitions": n_transitions,
-        "n_transitions_label": "provisional (H_i - 1 per patient)",
-        "n_transitions_uncapped": int((T - 1).sum()),
+        "horizon": HORIZON,
+        "n_transitions_sliding_window": n_sliding,
+        "n_transitions_unique": int((T - 1).sum()),
         "thesis_replay_buffer": THESIS_REPLAY_BUFFER,
-        "matches_thesis": n_transitions == THESIS_REPLAY_BUFFER,
+        "matches_thesis": n_sliding == THESIS_REPLAY_BUFFER,
     }
     _write_json(result, _out_dir(cfg) / "D6_trajectory_stats.json")
     return result
@@ -318,7 +349,7 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
     """
     Write SUMMARY.md: the key number of each check, its rule, and the
     decision the rule suggests. The suggestion is mechanical; nothing is
-    applied.
+    applied. Rows whose rule is 'descriptive' report the data only.
 
     Returns
     -------
@@ -327,13 +358,12 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
     """
     # D1
     flat = d1["K99"] <= FLAT_K99_MAX
-    cov = {int(n): v["coverage_ge_n"] for n, v in d1["by_threshold"].items()}
-    mask_n = next((n for n in sorted(cov) if cov[n] >= MASK_MIN_COVERAGE), None)
-    cov_text = ", ".join(f"{n}→{c:.3f}" for n, c in sorted(cov.items()))
+    support_text = ", ".join(
+        f"n≥{n}: {v['n_actions_ge_n']} / {v['coverage_ge_n']:.1%}"
+        for n, v in sorted(d1["by_threshold"].items(), key=lambda kv: int(kv[0])))
 
     # D2
     top = d2.iloc[0]
-    dependent = d2.loc[d2["cramers_v"] >= DEPENDENCE_V]
 
     # D3
     change = d3.loc[CHANGE_LEVELS].sum()
@@ -342,10 +372,12 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
 
     # D4
     enc_gap = d4["enc_<30"].max() - d4["enc_<30"].min()
-    pat_gap = d4["patient_any_<30"].max() - d4["patient_any_<30"].min()
     lt30_text = "/".join(f"{v:.1%}" for v in d4["enc_<30"])
     pat_text = "/".join(f"{v:.1%}" for v in d4["patient_any_<30"])
-    no_stratify = enc_gap < STRATIFY_MAX_GAP and pat_gap < STRATIFY_MAX_GAP
+    tests = d4["p_vs_train"].dropna()
+    test_text = ", ".join(f"train vs {name} z={d4.loc[name, 'z_vs_train']:.2f}, p={p:.3f}"
+                          for name, p in tests.items())
+    no_stratify = not (tests < STRATIFY_ALPHA).any()
 
     # D5
     all_zero = d5.loc[d5["all_zero"], "column"].tolist()
@@ -357,35 +389,35 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
          f"K99 ≤ ~{FLAT_K99_MAX} → flat",
          "Flat joint action (Eqs. 3.20–3.23 as written)" if flat
          else "Factored Q (one 4-way head per sub-action)"),
-        ("D1", "Mask threshold n", f"coverage_ge_n: {cov_text}",
-         f"min n with ≥{MASK_MIN_COVERAGE}",
-         f"n = {mask_n}" if mask_n is not None
-         else f"No n in {list(MASK_THRESHOLDS)} reaches {MASK_MIN_COVERAGE}"),
+        ("D1", "Support profile", f"{support_text} (actions / coverage)", "descriptive",
+         "Support filtering is handled by the behavioural-deviation constraint "
+         "(Eq. 3.47–3.48), not a count threshold"),
         ("D2", "Sub-action dependence",
-         f"max V = {top['cramers_v']:.3f} ({top['sub_action_a']} × {top['sub_action_b']}); "
-         f"{len(dependent)}/{len(d2)} pairs with V ≥ {DEPENDENCE_V}",
-         f"any V ≥ {DEPENDENCE_V} → dependent",
-         "Dependent → supports flat over additive factored Q" if len(dependent)
-         else "No pair dependent → additive factored Q is not contradicted"),
+         f"max V = {top['cramers_v']:.3f} ({top['sub_action_a']} × {top['sub_action_b']})",
+         "descriptive",
+         "Co-prescription association only; does not test outcome additivity, "
+         "so it does not decide flat vs factored"),
         ("D3", "Action imbalance", f"change share (Down+Up): {change_text}",
          f"flag < {RARE_CHANGE_SHARE:.0%}",
          f"Flag: {', '.join(rare_change)}" if rare_change else "No sub-action flagged"),
         ("D4", "Stratify split",
-         f"<30 share train/val/test: {lt30_text} (encounters), {pat_text} (patients with any <30)",
-         "Δ < 1 pp (both levels) → no",
+         f"patients with any <30 train/val/test: {pat_text} ({test_text}); "
+         f"encounter <30 share {lt30_text} (Δ {enc_gap * 100:.2f} pp, descriptive)",
+         f"patient-level two-proportion z-test: any p < {STRATIFY_ALPHA} → stratify",
          "No stratification; keep stratify: false" if no_stratify
-         else f"Consider stratifying (Δ enc {enc_gap * 100:.2f} pp, Δ patient {pat_gap * 100:.2f} pp)"),
+         else "Consider stratifying"),
         ("D5", "Sparse one-hot", f"all_zero: {all_zero}; rare: {rare}", "remove / review",
          "; ".join(filter(None, [
              f"Remove level(s): {', '.join(all_zero)}" if all_zero else "",
              f"Review (merge or document): {', '.join(rare)}" if rare else "",
          ])) or "Nothing to remove or review"),
         ("D6", "Horizon & buffer",
-         f"n_transitions = {d6['n_transitions']:,} {d6['n_transitions_label']} "
-         f"(thesis: {THESIS_REPLAY_BUFFER:,}; uncapped Σ(T_i − 1) = {d6['n_transitions_uncapped']:,})",
-         "match?",
+         f"sliding window (Eq. 3.37, H={d6['horizon']}) = {d6['n_transitions_sliding_window']:,}; "
+         f"unique Σ(T_i − 1) = {d6['n_transitions_unique']:,} (thesis: {THESIS_REPLAY_BUFFER:,})",
+         "sliding window matches Table 3.16?",
          "Matches Table 3.16" if d6["matches_thesis"]
-         else f"Mismatch ({d6['n_transitions'] - THESIS_REPLAY_BUFFER:+,}): update Table 3.16 or the transition definition"),
+         else f"Mismatch ({d6['n_transitions_sliding_window'] - THESIS_REPLAY_BUFFER:+,}): "
+              "update Table 3.16 or the transition definition"),
     ]
 
     lines = [

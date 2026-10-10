@@ -1,6 +1,4 @@
 column,count,prevalence,all_zero,rare
-admission_type_id__Other,2,6.305170239596469e-05,False,True
-admission_source_id__Other,4,0.00012610340479192938,False,True
 diag_1__Unknown,6,0.00018915510718789407,False,True
 prev_action_repaglinide__Down,6,0.00018915510718789407,False,True
 prev_action_repaglinide__Up,17,0.0005359394703656999,False,True
@@ -45,7 +43,7 @@ admission_source_id__Transfer,1454,0.04583858764186633,False,False
 diag_1__Genitourinary,1603,0.0505359394703657,False,False
 comorbidity_trend__Stable,1642,0.05176544766708701,False,False
 discharge_disposition_id__Unknown,1674,0.05277427490542245,False,False
-admission_source_id__Unknown,2012,0.06343001261034048,False,False
+admission_source_id__Unknown,2016,0.0635561160151324,False,False
 diag_1__Injury,2254,0.0710592686002522,False,False
 A1Cresult__>8,2258,0.07118537200504414,False,False
 diag_3__Genitourinary,2365,0.07455863808322824,False,False
@@ -101,7 +99,7 @@ prev_action_thiazolidinediones__No,17519,0.5523013871374527,False,False
 discharge_disposition_id__Home,17533,0.5527427490542245,False,False
 admission_source_id__EmergencyRoom,19433,0.612641866330391,False,False
 prev_action_repaglinide__No,19959,0.6292244640605297,False,False
-admission_type_id__Emergency,23391,0.7374211853720051,False,False
+admission_type_id__Emergency,23393,0.737484237074401,False,False
 race__Caucasian,23591,0.7437263556116015,False,False
 A1Cresult__None,27053,0.8528688524590164,False,False
 max_glu_serum__None,29784,0.9389659520807062,False,False

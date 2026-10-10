@@ -35,14 +35,9 @@
     "23": 3,
     "40": 1
   },
-  "H_cap": 3,
-  "H_distribution": {
-    "2": 7138,
-    "3": 4231
-  },
-  "n_transitions": 15600,
-  "n_transitions_label": "provisional (H_i - 1 per patient)",
-  "n_transitions_uncapped": 20351,
+  "horizon": 3,
+  "n_transitions_sliding_window": 25102,
+  "n_transitions_unique": 20351,
   "thesis_replay_buffer": 30263,
   "matches_thesis": false
 }
