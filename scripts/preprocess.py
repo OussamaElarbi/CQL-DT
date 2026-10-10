@@ -6,6 +6,7 @@ data/processed/{train,val,test}/.
 Config is loaded from configs/preprocess.yaml.
 """
 
+import json
 from pathlib import Path
 
 import src.preprocessing.filtering as filtering
@@ -86,6 +87,7 @@ def preprocess_data(df, config):
     return splits, state_cols, action_cols
 
 
+# IDs and readmitted are kept on purpose: the transition builder needs them; state_columns excludes them from the network input.
 def export_splits(splits, config):
     """
     Write each split to <processed_dir>/<name>/<name>.csv.
@@ -111,6 +113,54 @@ def export_splits(splits, config):
     return paths
 
 
+def export_feature_columns(state_cols, action_cols, config):
+    """
+    Write <processed_dir>/feature_columns.json, so the training phase reads
+    the column lists instead of rebuilding them.
+
+    Keys:
+      metadata_columns          : [encounter_id, patient_nbr, readmitted]
+      state_columns             : state_cols (network input, in order)
+      action_columns            : the 5 categorical action_<name> columns
+      action_indicator_columns  : action_cols (the 20 one-hot columns)
+      n_state_features          : len(state_cols)
+
+    Parameters
+    ----------
+    state_cols, action_cols : list[str]
+        Output of preprocess_data.
+    config : dict
+        Parsed preprocess.yaml, with 'processed_dir', 'split' and
+        'action_space' keys.
+
+    Returns
+    -------
+    Path
+        The written file.
+
+    Raises
+    ------
+    ValueError
+        If a metadata column is in state_cols.
+    """
+    metadata_cols = ['encounter_id', config['split']['group_by'], 'readmitted']
+    leaked = set(state_cols) & set(metadata_cols)
+    if leaked:
+        raise ValueError(f"Metadata columns in state_columns: {sorted(leaked)}")
+
+    columns = {
+        'metadata_columns': metadata_cols,
+        'state_columns': list(state_cols),
+        'action_columns': list(config['action_space']['sub_actions']),
+        'action_indicator_columns': list(action_cols),
+        'n_state_features': len(state_cols),
+    }
+    path = Path(config['processed_dir']) / "feature_columns.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(columns, indent=2) + "\n")
+    return path
+
+
 #main method to run the preprocessing script
 if __name__ == "__main__":
     import pandas as pd
@@ -130,3 +180,6 @@ if __name__ == "__main__":
     # Save the train, val and test splits
     for name, path in export_splits(splits, config).items():
         print(f"{name} split saved to {path} ({len(splits[name])} rows)")
+
+    # Save the state / action column lists for the training phase
+    print(f"Feature columns saved to {export_feature_columns(state_cols, action_cols, config)}")
