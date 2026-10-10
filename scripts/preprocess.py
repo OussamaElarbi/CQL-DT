@@ -36,8 +36,10 @@ def preprocess_data(df, config):
 
     Only the scaler is fit, on train only. Grouping and one-hot encoding use
     fixed category lists, so the same function is applied to every split.
-    Step 7 also writes the split patient IDs to config['processed_dir'], and
-    step 9 the fitted scaler to config['scaler_path'].
+    The Phase 3 cohort (after step 6) is written to
+    <processed_dir>/preprocessed_data.csv. Step 7 also writes the split
+    patient IDs to config['processed_dir'], and step 9 the fitted scaler to
+    config['scaler_path'].
 
     Parameters
     ----------
@@ -62,6 +64,9 @@ def preprocess_data(df, config):
     df_filtered = filtering.apply_inclusion_exclusion_criteria(df_filtered, config)
     df_filtered = action_space.build_action_space(df_filtered, config)
     df_filtered = feature_engineering.add_temporal_features(df_filtered, config)
+
+    # Phase 3 cohort, before splitting/encoding (read by the cohort EDA notebooks)
+    df_filtered.to_csv(Path(config['processed_dir']) / "preprocessed_data.csv", index=False)
 
     # Phase 4 - split
     train, val, test = splitting.split_by_patient(df_filtered, config)
