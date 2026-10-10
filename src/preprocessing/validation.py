@@ -21,6 +21,8 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
       allowed) or is listed in cfg['state_exclude'] (identifiers, the
       readmitted label, the action).
     - The patient sets of the splits are pairwise disjoint.
+    - Every patient has at least cfg['min_encounters_per_patient']
+      encounters in its split (needed to form a transition).
 
     Parameters
     ----------
@@ -29,8 +31,8 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
     state_cols, action_cols : list[str]
         Final state and action feature names.
     cfg : dict
-        Parsed preprocess.yaml, with 'scale_columns', 'state_exclude' and
-        'split' keys.
+        Parsed preprocess.yaml, with 'scale_columns', 'state_exclude',
+        'split' and 'min_encounters_per_patient' keys.
     tol : float, default 1e-3
         Absolute tolerance for the train mean/std check (the scaled columns
         are float32).
@@ -70,6 +72,13 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
         for b in names[i + 1:]:
             if patient_sets[a] & patient_sets[b]:
                 raise ValueError(f"{a} and {b} share patients.")
+
+    min_enc = cfg['min_encounters_per_patient']
+    for name, split in splits.items():
+        counts = split[group_by].value_counts()
+        short = counts[counts < min_enc]
+        if len(short):
+            raise ValueError(f"{name}: {len(short)} patients have fewer than {min_enc} encounters.")
 
     print(f"Final checks passed: {len(state_cols)} state features, {len(action_cols)} action "
           f"indicators, {len(reference)} columns per split.")
