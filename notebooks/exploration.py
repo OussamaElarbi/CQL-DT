@@ -268,7 +268,8 @@ def medication_group_checks(
         print("Encounters by number of prescribed drugs in the group:")
         print(n_active.value_counts().sort_index().to_string())
         print(f"Up + Down in same encounter (conflict):      {up_down.sum()}")
-        print(f"Down + Steady, no Up (Down masked by max):  {down_steady.sum()}")
+        print("Down + Steady, no Up (resolved to Down by φ; an ordinal max would give Steady): "
+              f"{down_steady.sum()}")
         if up_down.any():
             cols = ["patient_nbr", "encounter_id", *drugs]
             print(df.loc[up_down, cols].to_string(index=False))

@@ -229,8 +229,8 @@ def report_grouping_conflicts(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     Print, per drug-class sub-action, how often the grouping rule matters.
 
     - down_masked_by_steady: a Down and a Steady (and no Up) in the same
-      encounter. A plain ordinal max returns Steady; grouping_priority
-      keeps Down.
+      encounter. φ (grouping_priority) resolves these to Down; the count is
+      how many encounters a plain ordinal max would have hidden as Steady.
     - up_and_down: an Up and a Down in the same encounter, resolved as Up.
 
     df is not modified.
@@ -264,5 +264,6 @@ def report_grouping_conflicts(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             "up_and_down": int((has["Up"] & has["Down"]).sum()),
         }
     counts = pd.DataFrame.from_dict(rows, orient="index")
-    print(f"Within-class grouping conflicts (encounters):\n{counts.to_string()}")
+    print("Within-class grouping conflicts (encounters; down_masked_by_steady is "
+          f"resolved to Down by φ):\n{counts.to_string()}")
     return counts
