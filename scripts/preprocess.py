@@ -66,7 +66,9 @@ def preprocess_data(df, config):
     df_filtered = feature_engineering.add_temporal_features(df_filtered, config)
 
     # Phase 3 cohort, before splitting/encoding (read by the cohort EDA notebooks)
-    df_filtered.to_csv(Path(config['processed_dir']) / "preprocessed_data.csv", index=False)
+    out_dir = Path(config['processed_dir'])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    df_filtered.to_csv(out_dir / "preprocessed_data.csv", index=False)
 
     # Phase 4 - split
     train, val, test = splitting.split_by_patient(df_filtered, config)
