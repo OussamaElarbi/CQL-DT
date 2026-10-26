@@ -14,10 +14,12 @@ def drop_non_state_columns(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     The cfg['drop_non_state'] columns are recorded DURING the current
     encounter and reveal the clinician's decision a_t:
 
-    - change and diabetesMed summarise medication activity in the
-      encounter, so they are part of the action. In the state they would
-      leak the action; in the action space they duplicate the grouped
-      sub-actions. Dropped from both.
+    - diabetesMed summarises medication activity in the encounter, so it is
+      part of the action. In the state it would leak the action; in the
+      action space it duplicates the grouped sub-actions. Dropped from both.
+      change is similar but is no longer dropped: the rewards need it, so
+      it is kept as an aux column (cfg['aux_columns'], D6) and kept out of
+      the state by get_state_columns.
     - num_medications counts the distinct medications the clinician
       prescribed or administered in the encounter. It leaks how many drugs
       were prescribed, which is part of the action being learned, so it is
@@ -61,22 +63,24 @@ def get_state_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
         Encounter-level dataframe after feature engineering.
     cfg : dict
         Parsed preprocess.yaml, with 'state_exclude' (a list of column
-        groups), 'onehot_columns' and 'scale_columns' keys.
+        groups), 'aux_columns', 'onehot_columns', 'scale_columns' and
+        'binary_columns' keys.
 
     Returns
     -------
     list[str]
-        cfg['onehot_columns'] followed by cfg['scale_columns'].
+        cfg['onehot_columns'], cfg['scale_columns'], then cfg['binary_columns'].
 
     Raises
     ------
     KeyError
         If any configured state column is missing from df.
     ValueError
-        If a configured state column appears in cfg['state_exclude'].
+        If a configured state column appears in cfg['state_exclude'] or
+        cfg['aux_columns'].
     """
-    excluded = {col for group in cfg['state_exclude'] for col in group}
-    wanted = cfg['onehot_columns'] + cfg['scale_columns']
+    excluded = {col for group in cfg['state_exclude'] for col in group} | set(cfg['aux_columns'])
+    wanted = cfg['onehot_columns'] + cfg['scale_columns'] + cfg['binary_columns']
 
     missing = set(wanted) - set(df.columns)
     if missing:

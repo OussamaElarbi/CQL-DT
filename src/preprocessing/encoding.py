@@ -2,7 +2,7 @@
 Categorical encoding of the state and the action (Phase 5).
 
 Nothing here is fit on the data. Admission/discharge codes are grouped with
-the config maps, diagnoses with the Strack et al. (2014) ICD-9 scheme, and
+the config maps, diagnoses with ICD9_GROUPS (based on Strack et al. 2014), and
 every one-hot column uses a category list fixed in advance. The admission
 groups follow the merged config from diagnostic D5: type 7 (Trauma Center)
 is Emergency, and unlisted admission sources fall back to Unknown, so
@@ -19,33 +19,38 @@ import pandas as pd
 
 from src.action_space import PREV_ACTION_COLS
 from src.preprocessing.feature_engineering import (
-    COMORBIDITY_TREND_CATEGORIES,
-    GLYCEMIC_TREND_CATEGORIES,
     PREV_ACTION_CATEGORIES,
     PREV_READMISSION_WINDOW_CATEGORIES,
 )
 
-# Strack et al. (2014), Table 2: inclusive ranges on the integer part of an
-# ICD-9 code. The ranges do not overlap, so check order does not matter.
+# ICD-9 diagnosis groups: Strack et al. (2014), Table 2, with HeartFailure
+# (428), RenalFailure (584-586), COPD (490-496) and Septicaemia (038) as
+# their own groups (D4), so rewards R11, R13 and R14 are observable in the
+# state. Inclusive ranges on the integer part of an ICD-9 code.
+# _group_icd9 returns the FIRST label whose ranges contain the code, so
+# check order matters: the four specific groups overlap Circulatory,
+# Genitourinary, Respiratory and Other by design and are listed first so
+# they win. 403/404 (hypertensive kidney disease) stay in Circulatory.
 # Any other numeric code, and every V/E code, is 'Other'; a missing code
 # ('Unknown' after handle_missing_values) is 'Unknown'.
-ICD9_SCHEMES = {
-    "strack_2014": {
-        "Circulatory": [(390, 459), (785, 785)],
-        "Respiratory": [(460, 519), (786, 786)],
-        "Digestive": [(520, 579), (787, 787)],
-        "Diabetes": [(250, 250)],                   # 250.xx
-        "Injury": [(800, 999)],
-        "Musculoskeletal": [(710, 739)],
-        "Genitourinary": [(580, 629), (788, 788)],
-        "Neoplasms": [(140, 239)],
-    },
+ICD9_GROUPS = {
+    "HeartFailure": [(428, 428)],
+    "RenalFailure": [(584, 586)],
+    "COPD": [(490, 496)],
+    "Septicaemia": [(38, 38)],                  # 038.x, stored as '38' in the raw data
+    "Circulatory": [(390, 459), (785, 785)],
+    "Respiratory": [(460, 519), (786, 786)],
+    "Digestive": [(520, 579), (787, 787)],
+    "Diabetes": [(250, 250)],                   # 250.xx
+    "Injury": [(800, 999)],
+    "Musculoskeletal": [(710, 739)],
+    "Genitourinary": [(580, 629), (788, 788)],
+    "Neoplasms": [(140, 239)],
 }
 
-# label sets produced by feature_engineering.py
+# label sets produced by feature_engineering.py (a1c_trend and
+# comorbidity_trend were dropped from the state, D9)
 ENGINEERED_CATEGORIES = {
-    "a1c_trend": GLYCEMIC_TREND_CATEGORIES,
-    "comorbidity_trend": COMORBIDITY_TREND_CATEGORIES,
     "prev_readmission_window": PREV_READMISSION_WINDOW_CATEGORIES,
     **{col: PREV_ACTION_CATEGORIES for col in PREV_ACTION_COLS},
 }
@@ -61,7 +66,7 @@ def apply_grouping(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
       cast to int and looked up in cfg['grouping'][col]. Unlisted or missing
       codes get cfg['grouping_fallback'][col].
     - Diagnosis columns (cfg['grouping']['diag_columns']) are grouped with
-      the ICD-9 scheme named by cfg['grouping']['diag_scheme'] (_group_icd9).
+      ICD9_GROUPS (_group_icd9).
 
     Parameters
     ----------
@@ -81,7 +86,7 @@ def apply_grouping(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         If a grouped column is missing from df.
     ValueError
         If a code is listed in two groups, an ID is not numeric, a diagnosis
-        code is not a valid ICD-9 code, the diagnosis scheme is unknown, or a
+        code is not a valid ICD-9 code, or a
         grouped column ends with NaN or a label outside its allowed set.
     """
     labels = grouped_labels(cfg)
@@ -92,9 +97,8 @@ def apply_grouping(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     out = df.copy()
     for col, fallback in cfg['grouping_fallback'].items():
         out[col] = _group_codes(out[col], cfg['grouping'][col], fallback, col)
-    scheme = ICD9_SCHEMES[cfg['grouping']['diag_scheme']]
     for col in cfg['grouping']['diag_columns']:
-        out[col] = _group_diag(out[col], scheme, col)
+        out[col] = _group_diag(out[col], col)
 
     for col, allowed in labels.items():
         if out[col].isna().any():
@@ -110,22 +114,14 @@ def grouped_labels(cfg: dict) -> dict[str, list[str]]:
     Allowed labels of every grouped column, in one-hot category order.
 
     ID columns: the group names in config order, then the fallback if it is
-    not already a group. Diagnosis columns: the scheme's groups, then
+    not already a group. Diagnosis columns: the ICD9_GROUPS labels, then
     'Other' and 'Unknown'.
-
-    Raises
-    ------
-    ValueError
-        If cfg['grouping']['diag_scheme'] is not in ICD9_SCHEMES.
     """
     labels = {
         col: list(dict.fromkeys([*cfg['grouping'][col], fallback]))
         for col, fallback in cfg['grouping_fallback'].items()
     }
-    scheme_name = cfg['grouping']['diag_scheme']
-    if scheme_name not in ICD9_SCHEMES:
-        raise ValueError(f"Unknown diag_scheme {scheme_name!r}; known: {list(ICD9_SCHEMES)}")
-    diag_labels = [*ICD9_SCHEMES[scheme_name], "Other", "Unknown"]
+    diag_labels = [*ICD9_GROUPS, "Other", "Unknown"]
     for col in cfg['grouping']['diag_columns']:
         labels[col] = diag_labels
     return labels
@@ -146,23 +142,24 @@ def _group_codes(series: pd.Series, groups: dict, fallback: str, col: str) -> pd
     return codes.map(code_to_label).fillna(fallback).astype(object)
 
 
-def _group_diag(series: pd.Series, scheme: dict, col: str) -> pd.Series:
+def _group_diag(series: pd.Series, col: str) -> pd.Series:
     """Group ICD-9 codes with _group_icd9; missing codes -> 'Unknown'."""
     mapping = {}
     for code in series.dropna().unique():             # ~700 unique codes, not ~45k rows
         try:
-            mapping[code] = _group_icd9(code, scheme)
+            mapping[code] = _group_icd9(code)
         except ValueError:
             raise ValueError(f"{col} has an invalid ICD-9 code: {code!r}") from None
     return series.map(mapping).fillna("Unknown").astype(object)
 
 
-def _group_icd9(code, scheme: dict) -> str:
+def _group_icd9(code) -> str:
     """
     Group label of one ICD-9 code.
 
     'Unknown' -> 'Unknown'; V/E codes -> 'Other'; otherwise the integer part
-    (428.5 -> 428) is looked up in scheme's ranges, falling back to 'Other'.
+    (428.5 -> 428) is looked up in ICD9_GROUPS's ranges in order, and the first
+    matching label is returned, falling back to 'Other'.
     Raises ValueError if the code is not numeric.
     """
     code = str(code).strip()
@@ -171,7 +168,7 @@ def _group_icd9(code, scheme: dict) -> str:
     if code[:1] in ("V", "E"):
         return "Other"
     x = int(float(code))
-    for label, ranges in scheme.items():
+    for label, ranges in ICD9_GROUPS.items():
         if any(lo <= x <= hi for lo, hi in ranges):
             return label
     return "Other"

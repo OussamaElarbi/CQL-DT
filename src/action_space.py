@@ -122,6 +122,11 @@ def build_action_space(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     conflict. pi() is used only inside the group max; the output keeps the
     ordinal status_levels as its categories.
 
+    After filtering.exclude_same_class_concurrent (D2) no encounter has
+    more than one active (non-"No") drug in a class, so the max() only
+    selects that single drug and no within-class conflict remains. This is
+    checked: a class with two active drugs raises.
+
     Raw medication statuses are fully represented by the action_* columns
     (and later prev_action_*). They are dropped here, by the only function
     that consumes them, so they cannot reach the state or the encoder.
@@ -149,10 +154,16 @@ def build_action_space(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     ------
     ValueError
         If a drug column is missing, contains NaN, or has values outside
-        status_levels.
+        status_levels, or an encounter has more than one active drug in a
+        class (exclude_same_class_concurrent did not run).
     """
     _validate_drugs(df, cfg)
     acfg = cfg['action_space']
+    for col, drugs in acfg['sub_actions'].items():
+        n_multi = int((df[drugs].ne("No").sum(axis=1) > 1).sum())
+        if n_multi:
+            raise ValueError(f"{col}: {n_multi} encounters have more than one active drug; "
+                             "run filtering.exclude_same_class_concurrent first.")
     priority = acfg['grouping_priority']
     label = {p: status for status, p in priority.items()}
 
@@ -184,7 +195,8 @@ def get_action_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
         Encounter-level dataframe after build_action_space.
     cfg : dict
         Parsed preprocess.yaml, with an 'action_space' key ('sub_actions',
-        'status_levels') and 'onehot_columns' and 'scale_columns' keys.
+        'status_levels') and 'onehot_columns', 'scale_columns' and
+        'binary_columns' keys.
 
     Returns
     -------
@@ -210,7 +222,7 @@ def get_action_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
     if missing:
         raise KeyError(f"Action columns missing from df: {sorted(missing)}")
 
-    leaked = set(wanted) & set(cfg['onehot_columns'] + cfg['scale_columns'])
+    leaked = set(wanted) & set(cfg['onehot_columns'] + cfg['scale_columns'] + cfg['binary_columns'])
     if leaked:
         raise ValueError(f"Action columns configured as state features: {sorted(leaked)}")
 
@@ -227,6 +239,9 @@ def get_action_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
 def report_grouping_conflicts(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     Print, per drug-class sub-action, how often the grouping rule matters.
+
+    Kept as a check: after filtering.exclude_same_class_concurrent (D2)
+    every count is 0.
 
     - down_masked_by_steady: a Down and a Steady (and no Up) in the same
       encounter. φ (grouping_priority) resolves these to Down; the count is

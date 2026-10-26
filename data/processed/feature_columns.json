@@ -2,7 +2,9 @@
   "metadata_columns": [
     "encounter_id",
     "patient_nbr",
-    "readmitted"
+    "readmitted",
+    "change",
+    "is_first_visit"
   ],
   "state_columns": [
     "race__Caucasian",
@@ -34,6 +36,10 @@
     "discharge_disposition_id__AcuteTransfer",
     "discharge_disposition_id__LeftAMA",
     "discharge_disposition_id__Unknown",
+    "diag_1__HeartFailure",
+    "diag_1__RenalFailure",
+    "diag_1__COPD",
+    "diag_1__Septicaemia",
     "diag_1__Circulatory",
     "diag_1__Respiratory",
     "diag_1__Digestive",
@@ -44,6 +50,10 @@
     "diag_1__Neoplasms",
     "diag_1__Other",
     "diag_1__Unknown",
+    "diag_2__HeartFailure",
+    "diag_2__RenalFailure",
+    "diag_2__COPD",
+    "diag_2__Septicaemia",
     "diag_2__Circulatory",
     "diag_2__Respiratory",
     "diag_2__Digestive",
@@ -54,6 +64,10 @@
     "diag_2__Neoplasms",
     "diag_2__Other",
     "diag_2__Unknown",
+    "diag_3__HeartFailure",
+    "diag_3__RenalFailure",
+    "diag_3__COPD",
+    "diag_3__Septicaemia",
     "diag_3__Circulatory",
     "diag_3__Respiratory",
     "diag_3__Digestive",
@@ -72,15 +86,6 @@
     "max_glu_serum__Norm",
     "max_glu_serum__>200",
     "max_glu_serum__>300",
-    "a1c_trend__NotMeasured",
-    "a1c_trend__Improving",
-    "a1c_trend__Stable",
-    "a1c_trend__Worsening",
-    "comorbidity_trend__NoPriorHistory",
-    "comorbidity_trend__AtCeiling",
-    "comorbidity_trend__Increasing",
-    "comorbidity_trend__Stable",
-    "comorbidity_trend__Decreasing",
     "prev_readmission_window__NoPriorHistory",
     "prev_readmission_window__Within30",
     "prev_readmission_window__After30",
@@ -117,7 +122,13 @@
     "number_emergency",
     "number_inpatient",
     "number_diagnoses",
-    "rolling_avg_time_in_hospital"
+    "rolling_avg_time_in_hospital",
+    "missing_data_flag",
+    "regimen_change_flag"
+  ],
+  "binary_columns": [
+    "missing_data_flag",
+    "regimen_change_flag"
   ],
   "action_columns": [
     "action_metformin",
@@ -148,5 +159,5 @@
     "action_thiazolidinediones__Steady",
     "action_thiazolidinediones__Up"
   ],
-  "n_state_features": 113
+  "n_state_features": 118
 }

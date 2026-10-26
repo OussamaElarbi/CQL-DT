@@ -4,6 +4,14 @@ Temporal feature engineering for the diabetic readmission dataset.
 Every feature is computed per patient in encounter_id order and uses only
 the current and earlier encounters, so no future information leaks into E_t.
 
+- add_data_quality_flags: is_first_visit (aux) and the binary state
+  features missing_data_flag and regimen_change_flag (D5). Runs before
+  build_action_space, on the raw drug columns.
+- add_temporal_features: prev_action_*, rolling_avg_time_in_hospital and
+  prev_readmission_window. Runs after build_action_space.
+add_glycemic_trend and add_comorbidity_trend are kept for traceability but
+are not used in the pipeline (D9).
+
 Output column names are descriptive snake_case; thesis symbols (R_k, a_t,
 ...) stay in the thesis.
 """
@@ -22,6 +30,73 @@ PREV_READMISSION_WINDOW_MAP = {"<30": "Within30", ">30": "After30", "NO": "Unkno
 PREV_READMISSION_WINDOW_CATEGORIES = ["NoPriorHistory", "Within30", "After30", "Unknown"]
 
 
+def add_data_quality_flags(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    Flag first visits, likely missing admissions and out-of-stay regimen changes (D5, D6).
+
+    Each encounter t is compared with the patient's previous KEPT encounter
+    t-1 (rows in (patient_nbr, encounter_id) order):
+
+    - is_first_visit: 1 at the patient's first kept encounter, else 0.
+    - missing_data_flag: 1 if number_inpatient[t] - number_inpatient[t-1] > 1
+      (more than one inpatient admission in between, at most one of which can
+      be t-1, so an admission is missing from the data), or
+      _raw_visit_index[t] - _raw_visit_index[t-1] > 1 (an encounter between
+      them was removed by the cohort exclusions).
+    - regimen_change_flag: 1 if any cfg['kept_medications'] drug switches
+      between "No" and not-"No" from t-1 to t while change[t] == "No", i.e.
+      the regimen changed outside the recorded stay (GP, clinic or the
+      patient).
+
+    Both flags are 0 at the first visit. All three columns are int8.
+    is_first_visit is an aux column (D6), not a state feature.
+    _raw_visit_index is dropped.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe after filtering, with the raw (unscaled)
+        number_inpatient, the raw kept drug columns, change and
+        _raw_visit_index (filtering.add_raw_visit_index).
+    cfg : dict
+        Parsed preprocess.yaml, with a 'kept_medications' key.
+
+    Returns
+    -------
+    pd.DataFrame
+        Copy of df, in its original row order, with the three flag columns
+        added and _raw_visit_index removed.
+
+    Raises
+    ------
+    KeyError
+        If a required column is missing.
+    ValueError
+        If number_inpatient or _raw_visit_index contains NaN, or
+        (patient_nbr, encounter_id) pairs are duplicated.
+    """
+    meds = list(cfg['kept_medications'])
+
+    def fn(out, grouped):
+        first = grouped.cumcount() == 0
+        # the first visit has no previous row -> NaN, and NaN > 1 is False
+        inpatient_jump = (out['number_inpatient'] - grouped['number_inpatient'].shift(1)) > 1
+        visit_removed = (out['_raw_visit_index'] - grouped['_raw_visit_index'].shift(1)) > 1
+        missing = (inpatient_jump | visit_removed) & ~first
+
+        active = out[meds].ne("No").astype("int8")
+        switched = active.ne(active.groupby(out['patient_nbr']).shift(1)).any(axis=1)
+        regimen = switched & out['change'].eq("No") & ~first   # NaN != x is True: mask first
+
+        return {'is_first_visit': first.astype("int8"),
+                'missing_data_flag': missing.astype("int8"),
+                'regimen_change_flag': regimen.astype("int8")}
+
+    out = _per_patient(df, fn, required=[*meds, 'change', 'number_inpatient', '_raw_visit_index'],
+                       no_nan=['number_inpatient', '_raw_visit_index'])
+    return out.drop(columns='_raw_visit_index')
+
+
 def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     Run every temporal feature step in order.
@@ -33,9 +108,12 @@ def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
     1. add_previous_action -> PREV_ACTION_COLS.
     2. add_rolling_avg_time_in_hospital -> rolling_avg_time_in_hospital (R_k).
-    3. add_glycemic_trend on A1Cresult -> a1c_trend.
-    4. add_comorbidity_trend on number_diagnoses -> comorbidity_trend.
-    5. add_prev_readmission_window on readmitted -> prev_readmission_window.
+    3. add_prev_readmission_window on readmitted -> prev_readmission_window.
+
+    a1c_trend (add_glycemic_trend) and comorbidity_trend
+    (add_comorbidity_trend) are no longer built (D9): both assume
+    consecutive encounters are adjacent in time, but inter-encounter
+    intervals are unobserved and admissions may be missing.
 
     Parameters
     ----------
@@ -54,8 +132,6 @@ def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
     df = add_previous_action(df)              # needs action_<name> from the step above
     df = add_rolling_avg_time_in_hospital(df)
-    df = add_glycemic_trend(df, col='A1Cresult', out_col='a1c_trend', severity_map=A1C_SEVERITY)
-    df = add_comorbidity_trend(df)
     df = add_prev_readmission_window(df)                     # previous encounter's readmitted only
     return df
 
@@ -172,6 +248,8 @@ def add_glycemic_trend(
 ) -> pd.DataFrame:
     """
     Change in a lab result's severity between consecutive encounters.
+
+    Not used in the pipeline (D9: inter-encounter intervals unobserved).
 
     Each encounter is compared with the patient's previous encounter:
     - 'Improving' / 'Stable' / 'Worsening': both encounters were tested and
@@ -312,6 +390,8 @@ def add_comorbidity_trend(
 ) -> pd.DataFrame:
     """
     Direction of change in the diagnosis count between consecutive encounters.
+
+    Not used in the pipeline (D9: inter-encounter intervals unobserved).
 
     Each encounter is compared with the patient's previous encounter, and the
     first matching label (in this priority order) is assigned:

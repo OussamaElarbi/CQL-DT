@@ -39,8 +39,8 @@ def fit_scaler(train_df: pd.DataFrame, cfg: dict) -> StandardScaler:
     train_df : pd.DataFrame
         The train split.
     cfg : dict
-        Parsed preprocess.yaml, with 'scale_columns' and 'scaler_path'
-        keys.
+        Parsed preprocess.yaml, with 'scale_columns', 'scaler_path',
+        'binary_columns' and 'aux_columns' keys.
 
     Returns
     -------
@@ -52,9 +52,13 @@ def fit_scaler(train_df: pd.DataFrame, cfg: dict) -> StandardScaler:
     KeyError
         If a scale column is missing from train_df.
     ValueError
-        If a scale column contains NaN.
+        If a scale column contains NaN, or is a binary or aux column
+        (cfg['binary_columns'], cfg['aux_columns']), which are never scaled.
     """
     cols = list(cfg['scale_columns'])
+    never_scaled = set(cols) & set(cfg['binary_columns'] + cfg['aux_columns'])
+    if never_scaled:
+        raise ValueError(f"Binary/aux columns listed in scale_columns: {sorted(never_scaled)}")
     _check_scale_columns(train_df, cols)
     scaler = StandardScaler().fit(train_df[cols])
 

@@ -1,10 +1,74 @@
 """
-End-of-pipeline checks on the encoded and scaled splits (after Phase 6).
+Pipeline checks: cohort rules before the split, and end-of-pipeline checks
+on the encoded and scaled splits (after Phase 6).
 
 Config is loaded from configs/preprocess.yaml.
 """
 
 import pandas as pd
+
+# diagnosis groups split out of Strack et al. (2014) for the rewards (D4)
+REWARD_DIAG_GROUPS = ["HeartFailure", "RenalFailure", "COPD", "Septicaemia"]
+# engineered features removed from the state (D9)
+DROPPED_FEATURE_PREFIXES = ("a1c_trend", "comorbidity_trend")
+FLAG_COLUMNS = ["is_first_visit", "missing_data_flag", "regimen_change_flag"]
+
+
+def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
+    """
+    Check the cohort exclusions and data-quality flags before the split.
+
+    Run after feature_engineering.add_data_quality_flags and before
+    build_action_space, while the raw diagnosis codes and drug columns are
+    still present.
+
+    - No patient is type-1-only (D1), recomputed from diag_1-diag_3 with
+      cfg['exclude']['type1_diabetes'] (only checked when keep_mixed is
+      true; otherwise no patient may have a type-1 code at all).
+    - No encounter has min_active_drugs or more active (non-"No") drugs in
+      a class listed in cfg['exclude']['same_class_concurrent'] (D2).
+    - is_first_visit, missing_data_flag and regimen_change_flag are in
+      {0, 1}, and both flags are 0 whenever is_first_visit is 1.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level cohort with the raw diagnosis codes, the raw drug
+        columns and the flag columns.
+    cfg : dict
+        Parsed preprocess.yaml, with 'exclude', 'grouping' and
+        'action_space' keys.
+
+    Raises
+    ------
+    ValueError
+        If any check fails.
+    """
+    tcfg = cfg['exclude']['type1_diabetes']
+    codes = df[cfg['grouping']['diag_columns']].astype(str)
+    t1 = codes.apply(lambda s: s.str.match(tcfg['type1_regex'])).any(axis=1).groupby(df['patient_nbr']).any()
+    t2 = codes.apply(lambda s: s.str.match(tcfg['type2_regex'])).any(axis=1).groupby(df['patient_nbr']).any()
+    bad = t1 & ~t2 if tcfg['keep_mixed'] else t1
+    if bad.any():
+        raise ValueError(f"{int(bad.sum())} type-1 patients remain after exclude_type1_patients.")
+
+    scfg = cfg['exclude']['same_class_concurrent']
+    for sub_action in scfg['sub_actions']:
+        drugs = cfg['action_space']['sub_actions'][sub_action]
+        n = int((df[drugs].ne("No").sum(axis=1) >= scfg['min_active_drugs']).sum())
+        if n:
+            raise ValueError(f"{n} encounters have >= {scfg['min_active_drugs']} active drugs in {sub_action}.")
+
+    for col in FLAG_COLUMNS:
+        invalid = set(df[col].unique()) - {0, 1}
+        if invalid:
+            raise ValueError(f"{col} has values outside {{0, 1}}: {sorted(invalid)}")
+    first = df['is_first_visit'] == 1
+    flagged_first = int((first & ((df['missing_data_flag'] == 1) | (df['regimen_change_flag'] == 1))).sum())
+    if flagged_first:
+        raise ValueError(f"{flagged_first} first visits have a data-quality flag set.")
+
+    print(f"Cohort checks passed: {len(df)} encounters, {df['patient_nbr'].nunique()} patients.")
 
 
 def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
@@ -23,6 +87,11 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
     - The patient sets of the splits are pairwise disjoint.
     - Every patient has at least cfg['min_encounters_per_patient']
       encounters in its split (needed to form a transition).
+    - cfg['aux_columns'] (change, is_first_visit) are in every split and
+      not in state_cols (D6).
+    - diag_{1,2,3}__<group> exists for every REWARD_DIAG_GROUPS group (D4).
+    - No column starting with a DROPPED_FEATURE_PREFIXES prefix is in a
+      split or in state_cols (D9).
 
     Parameters
     ----------
@@ -32,7 +101,8 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
         Final state and action feature names.
     cfg : dict
         Parsed preprocess.yaml, with 'scale_columns', 'state_exclude',
-        'split' and 'min_encounters_per_patient' keys.
+        'aux_columns', 'grouping', 'split' and 'min_encounters_per_patient'
+        keys.
     tol : float, default 1e-3
         Absolute tolerance for the train mean/std check (the scaled columns
         are float32).
@@ -61,7 +131,7 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
         raise ValueError(f"train scale columns not standardised: {list(off)}\n"
                          f"mean:\n{means[off]}\nstd:\n{stds[off]}")
 
-    excluded = {col for group in cfg['state_exclude'] for col in group}
+    excluded = {col for group in cfg['state_exclude'] for col in group} | set(cfg['aux_columns'])
     leaked = [col for col in state_cols if col.startswith("action_") or col in excluded]
     if leaked:
         raise ValueError(f"Action, label or identifier columns in the state: {leaked}")
@@ -79,6 +149,20 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
         short = counts[counts < min_enc]
         if len(short):
             raise ValueError(f"{name}: {len(short)} patients have fewer than {min_enc} encounters.")
+
+    missing_aux = set(cfg['aux_columns']) - set(reference)
+    if missing_aux:
+        raise ValueError(f"Aux columns missing from the splits: {sorted(missing_aux)}")
+
+    diag_cols = [f"{col}__{group}" for col in cfg['grouping']['diag_columns']
+                 for group in REWARD_DIAG_GROUPS]
+    missing_diag = [col for col in diag_cols if col not in reference]
+    if missing_diag:
+        raise ValueError(f"Diagnosis group columns missing from the splits: {missing_diag}")
+
+    stale = [col for col in reference + list(state_cols) if col.startswith(DROPPED_FEATURE_PREFIXES)]
+    if stale:
+        raise ValueError(f"Dropped features (D9) still present: {sorted(set(stale))}")
 
     print(f"Final checks passed: {len(state_cols)} state features, {len(action_cols)} action "
           f"indicators, {len(reference)} columns per split.")

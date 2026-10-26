@@ -15,6 +15,14 @@ exclude:
   admission_type_id: [4]
   admission_source_id: [11, 12, 13, 14]
   age_range: [20, 100]
+  type1_diabetes:                 # D1, patient level, applied before any other exclusion
+    type1_regex: '^250\.\d[13]$'  # 5th digit 1 or 3 = type I
+    type2_regex: '^250\.\d[02]$'  # 5th digit 0 or 2 = type II
+    keep_mixed: true              # patients with both types are kept
+    # codes without a 5th digit (250, 250.x) are untyped and ignored
+  same_class_concurrent:          # D2, encounter level
+    sub_actions: [action_sulfonylureas, action_thiazolidinediones]
+    min_active_drugs: 2           # status != "No"
 min_encounters_per_patient: 2
 
 grouping:                      # Phase 5 (src/preprocessing/encoding.py)
@@ -36,8 +44,8 @@ grouping:                      # Phase 5 (src/preprocessing/encoding.py)
     Unknown: [9, 15, 17, 20, 21]  # 15 Not Available, 21 Unknown/Invalid: listed for clarity
                                   # (absent from the raw data); unlisted codes, e.g.
                                   # 8 Court/Law Enforcement, -> fallback
-  diag_scheme: strack_2014     # ICD-9 grouping (Strack et al. 2014) for diag_columns
-  diag_columns: [diag_1, diag_2, diag_3]
+  diag_columns: [diag_1, diag_2, diag_3]   # grouped with encoding.ICD9_GROUPS (Strack et al.
+                                           # 2014 + HeartFailure, RenalFailure, COPD, Septicaemia, D4)
 
 grouping_fallback:             # label for codes not listed above, and for missing codes
   discharge_disposition_id: Unknown
@@ -56,12 +64,14 @@ categories:                    # fixed one-hot levels for the ungrouped raw colu
 
 onehot_columns: [race, gender, age, admission_type_id, admission_source_id,
                  discharge_disposition_id, diag_1, diag_2, diag_3,
-                 A1Cresult, max_glu_serum, a1c_trend, comorbidity_trend, prev_readmission_window,
+                 A1Cresult, max_glu_serum, prev_readmission_window,
                  prev_action_metformin, prev_action_insulin, prev_action_repaglinide,
                  prev_action_sulfonylureas, prev_action_thiazolidinediones]
 scale_columns: [time_in_hospital, num_lab_procedures, num_procedures,
                 number_outpatient, number_emergency, number_inpatient, number_diagnoses,
                 rolling_avg_time_in_hospital]
+binary_columns: [missing_data_flag, regimen_change_flag]   # 0/1 state features (D5), not scaled, not one-hot
+aux_columns: [change, is_first_visit]     # kept in the split files for the rewards (D6); never in the state
 
 raw_drug_columns: &raw_drugs
   [metformin, repaglinide, nateglinide, chlorpropamide, glimepiride,
@@ -71,8 +81,7 @@ raw_drug_columns: &raw_drugs
    glimepiride-pioglitazone, metformin-rosiglitazone, metformin-pioglitazone]
 
 drop_non_state:        # Table 3.9: describe the current encounter's medication action
-  - change
-  - diabetesMed
+  - diabetesMed        # change is kept as an aux column (D6)
   - num_medications    # count of medications the clinician prescribed this encounter
 
 drop_medications:      # Table 3.9 (Section 3.4.5), name: reason
@@ -100,9 +109,10 @@ kept_medications: &kept_meds
 action_space:                  # Eq. 3.24-3.28
   status_levels: ["No", Down, Steady, Up]      # "No" quoted: bare No is False in YAML 1.1
   grouping_priority: {"No": 0, Steady: 1, Down: 2, Up: 3}
-    # pi() in Eq. 3.27/3.28. Used ONLY inside the group max():
-    # any dose adjustment outranks no adjustment (Steady), and Up wins
-    # a within-class Up/Down conflict (1 encounter in the cohort).
+    # pi() in Eq. 3.27/3.28. Used ONLY inside the group max().
+    # After the same_class_concurrent exclusion no class has more than one
+    # active drug, so max() only selects the single active drug; no
+    # within-class conflict remains.
   sub_actions:                                 # output order
     action_metformin: [metformin]
     action_insulin: [insulin]
@@ -113,5 +123,6 @@ action_space:                  # Eq. 3.24-3.28
 state_exclude:
   - [patient_nbr, encounter_id, readmitted,
      action_metformin, action_insulin, action_repaglinide,
-     action_sulfonylureas, action_thiazolidinediones]
+     action_sulfonylureas, action_thiazolidinediones,
+     change, is_first_visit]                                  # aux columns (D6)
   # kept_medications not listed: build_action_space drops them
