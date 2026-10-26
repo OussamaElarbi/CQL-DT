@@ -6,9 +6,13 @@ columns, so the same code can describe the raw dataset or the cohort:
 
 - raw: data/raw/diabetic_data.csv as read.
 - cohort: the raw rows whose encounter_id is in the processed file
-  (see `cohort_with_raw_columns`). The processed file drops change,
-  diabetesMed, num_medications and the raw drug columns, so the cohort
-  versions of these checks need the raw columns back.
+  (see `cohort_with_raw_columns`). The processed file drops diabetesMed,
+  num_medications and the raw drug columns, so the cohort versions of
+  these checks need the raw columns back. change is kept in the processed
+  file as an aux column for the reward rules (D6).
+
+Pipeline logic (diagnosis grouping, exclusions, drug classes) is imported
+from src/ and read from the config, never re-typed here.
 
 Read the raw CSV with ``keep_default_na=False, na_values=["?"]`` so that
 '?' is the only missing marker and the literal lab value 'None' (test not
@@ -19,6 +23,8 @@ so they still work if a file was read with pandas defaults.
 from __future__ import annotations
 
 import pandas as pd
+
+from src.preprocessing import encoding, filtering
 
 # Table 3.8: non-medical features compared by dominance ratio
 NON_MEDICAL_FEATURES = [
@@ -46,7 +52,7 @@ MEDICATION_DROP = {
     "acarbose": "Near-Zero Variance",
     "nateglinide": "Near-Zero Variance",
     "glyburide-metformin": "Near-Zero Variance",
-    "change": "Describes current action; redundant with action space",
+    "change": "Describes current action; kept as aux column for reward rules (D6), not in state",
     "diabetesMed": "Describes current action; redundant with action space",
 }
 MEDICATION_KEEP = {
@@ -59,13 +65,6 @@ MEDICATION_KEEP = {
     "rosiglitazone": "Keep as Thiazolidinediones group",
     "pioglitazone": "Keep as Thiazolidinediones group",
 }
-
-# Eq. 3.27-3.28 drug classes
-MEDICATION_GROUPS = {
-    "sulfonylureas": ["glimepiride", "glyburide", "glipizide"],
-    "thiazolidinediones": ["rosiglitazone", "pioglitazone"],
-}
-
 
 def cohort_with_raw_columns(
     raw: pd.DataFrame, processed: pd.DataFrame
@@ -158,38 +157,6 @@ def patients_on_diabetes_meds(df: pd.DataFrame) -> None:
           f"({on_meds / total * 100:.2f}%)")
 
 
-def tier_reward_missingness(df: pd.DataFrame) -> None:
-    """
-    Print missingness in the raw features that feed the dual-tier reward (3.6).
-
-    Tier 1 (Eq. 3.43) uses A1Cresult, max_glu_serum, change, glycaemic
-    trend, comorbidity trend, time_in_hospital (vs. rolling average) and
-    num_medications (vs. previous encounter). Only A1Cresult and
-    max_glu_serum are ever missing; the trends are engineered in Section
-    3.4.4. Tier 2 (Eq. 3.44) depends only on 'readmitted', which is never
-    missing, so lab missingness is a Tier-1-only concern.
-    """
-    print("--- Tier-reward feature missingness ---")
-    tier1_cols = {
-        "A1Cresult": "I_A1c indicator (stable <=8, unstable >8)",
-        "max_glu_serum": "I_glu indicator (stable <200, unstable >200)",
-        "change": "I_change indicator (No vs Ch)",
-        "num_medications": "I_med indicator (<= previous encounter)",
-    }
-    n = len(df)
-    for col, desc in tier1_cols.items():
-        if col not in df.columns:
-            print(f"  [skip] '{col}' not found in this dataframe.")
-            continue
-        n_missing = int((~_tested(df[col])).sum())
-        print(f"  {col:<15} missing: {n_missing:>7,} / {n:,} "
-              f"({n_missing / n * 100:.2f}%)  -> {desc}")
-
-    n_label = int(df["readmitted"].isna().sum())
-    print(f"\n  readmitted      missing: {n_label:,} / {n:,} "
-          f"({n_label / n * 100:.2f}%, Tier 2 driver)")
-
-
 def _dominance(series: pd.Series) -> tuple[object, float]:
     """Return the most frequent value and its share (%), NaN shown as 'Missing'."""
     vc = series.fillna("Missing").value_counts(normalize=True) * 100
@@ -243,18 +210,39 @@ def medication_selection_table(df: pd.DataFrame) -> pd.DataFrame:
             .reset_index(drop=True))
 
 
-def medication_group_checks(
-    df: pd.DataFrame, groups: dict[str, list[str]] | None = None
-) -> None:
+def medication_group_checks(df: pd.DataFrame, cfg: dict) -> dict:
     """
-    Print, per drug class, how often within-class grouping matters (Eq. 3.27-3.28).
+    Print, per drug class, how often within-class grouping matters (Eq. 3.27-3.28, D2).
 
-    For each class: encounters by number of prescribed drugs, Up + Down
-    conflicts, and Down + Steady (no Up) cases, where a plain ordinal max
-    would hide the Down. Conflicting encounters are listed.
+    The classes are the cfg['exclude']['same_class_concurrent']['sub_actions']
+    entries of cfg['action_space']['sub_actions'] (sulfonylureas,
+    thiazolidinediones). For each class: encounters by number of active
+    (non-"No") drugs, Up + Down conflicts, Down + Steady (no Up) cases,
+    where a plain ordinal max would hide the Down, and the label
+    combinations of the active drugs in encounters with at least
+    min_active_drugs of them (e.g. "Steady + Up"). Conflicting encounters
+    are listed. Last, the visits D2 removes, from
+    `filtering.exclude_same_class_concurrent`.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe with the raw drug columns.
+    cfg : dict
+        Parsed preprocess.yaml, with exclude.same_class_concurrent and
+        action_space.sub_actions keys.
+
+    Returns
+    -------
+    dict
+        'combinations': one row per (class, combination) with its visit
+        count (empty when no encounter has two active drugs in a class);
+        'd2_report': the report of exclude_same_class_concurrent.
     """
-    groups = MEDICATION_GROUPS if groups is None else groups
-    for group, drugs in groups.items():
+    scfg = cfg['exclude']['same_class_concurrent']
+    combos = []
+    for sub_action in scfg['sub_actions']:
+        drugs = cfg['action_space']['sub_actions'][sub_action]
         g = df[drugs]
         n_up = g.eq("Up").sum(axis=1)
         n_down = g.eq("Down").sum(axis=1)
@@ -264,8 +252,8 @@ def medication_group_checks(
         up_down = (n_up > 0) & (n_down > 0)
         down_steady = (n_down > 0) & (n_steady > 0) & (n_up == 0)
 
-        print(f"\n=== {group} ===")
-        print("Encounters by number of prescribed drugs in the group:")
+        print(f"\n=== {sub_action} ({', '.join(drugs)}) ===")
+        print("Encounters by number of active drugs in the class:")
         print(n_active.value_counts().sort_index().to_string())
         print(f"Up + Down in same encounter (conflict):      {up_down.sum()}")
         print("Down + Steady, no Up (resolved to Down by φ; an ordinal max would give Steady): "
@@ -273,3 +261,153 @@ def medication_group_checks(
         if up_down.any():
             cols = ["patient_nbr", "encounter_id", *drugs]
             print(df.loc[up_down, cols].to_string(index=False))
+
+        multi = g[n_active >= scfg['min_active_drugs']]
+        labels = multi.apply(lambda row: " + ".join(sorted(row[row.ne("No")])), axis=1)
+        counts = labels.value_counts()
+        print(f"Encounters with >= {scfg['min_active_drugs']} active drugs: {len(multi)}")
+        if len(counts):
+            print("Label combinations of the active drugs:")
+            print(counts.to_string())
+        combos.extend({"class": sub_action, "combination": label, "visits": int(n)}
+                      for label, n in counts.items())
+
+    _, report = filtering.exclude_same_class_concurrent(df, cfg)
+    print(f"\nVisits removed by D2 (exclude_same_class_concurrent): {report}")
+    return {"combinations": pd.DataFrame(combos, columns=["class", "combination", "visits"]),
+            "d2_report": report}
+
+
+def diag_groups(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    Group label of every diagnosis column (cfg['grouping']['diag_columns']).
+
+    Uses the pipeline's `encoding._group_icd9`; a missing code (NaN or
+    'Unknown') is 'Unknown'.
+
+    Returns
+    -------
+    pd.DataFrame
+        One column per diagnosis column, same index as df.
+    """
+    out = {}
+    for col in cfg['grouping']['diag_columns']:
+        codes = df[col].fillna("Unknown").astype(str)
+        out[col] = codes.map({c: encoding._group_icd9(c) for c in codes.unique()})
+    return pd.DataFrame(out, index=df.index)
+
+
+def _has_previous_visit(df: pd.DataFrame) -> pd.Series:
+    """
+    True where the patient has an earlier visit in df.
+
+    Uses is_first_visit == 0 when the column is present (the cohort's
+    previous KEPT visit); otherwise the encounter_id order within the
+    patient (raw order).
+    """
+    if "is_first_visit" in df.columns:
+        return df["is_first_visit"].eq(0)
+    order = df.sort_values(["patient_nbr", "encounter_id"])
+    return order.groupby("patient_nbr").cumcount().gt(0).reindex(df.index)
+
+
+def reward_rule_inputs(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    How often each input of the guideline-concordance rules is observed.
+
+    Descriptive only: no reward logic. Each row counts the encounters where
+    the input is present. Diagnosis groups come from `diag_groups` (the
+    pipeline's ICD-9 grouping) over every diagnosis column. "A previous
+    kept visit exists" uses is_first_visit == 0 when df has the column
+    (cohort), else the raw encounter order.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe with A1Cresult, max_glu_serum, the raw
+        diagnosis codes, change and readmitted.
+    cfg : dict
+        Parsed preprocess.yaml, with a grouping.diag_columns key.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns input, used_by, count, share (count / encounters).
+    """
+    a1c, glu = df["A1Cresult"], df["max_glu_serum"]
+    groups = diag_groups(df, cfg)
+    rows = [
+        ('A1C measured (≠ "None")', "R01–R03, R17", _tested(a1c)),
+        ('A1C = ">8"', "R02/R03 trigger", a1c.eq(">8")),
+        ('A1C = "Norm"', "R01 (at goal), R17", a1c.eq("Norm")),
+        ('max glucose ">200" or ">300"', "R05/R07 trigger, R17 exception", glu.isin([">200", ">300"])),
+        ("A1C or max glucose measured", "guideline-rule inputs at t", _tested(a1c) | _tested(glu)),
+        ("HeartFailure in any of diag_1–3", "R13, R14", groups.eq("HeartFailure").any(axis=1)),
+        *((f"{g} in any of diag_1–3", "R11", groups.eq(g).any(axis=1))
+          for g in ("RenalFailure", "COPD", "Septicaemia")),
+        ("A previous kept visit exists", "R12, R13/R14 discontinuation", _has_previous_visit(df)),
+        ('change == "Ch"', "R12, R13/R14 discontinuation", df["change"].eq("Ch")),
+        ("readmitted present", "Tier 2", df["readmitted"].notna()),
+    ]
+    n = len(df)
+    return pd.DataFrame([{"input": name, "used_by": used_by, "count": int(mask.sum()),
+                          "share": mask.sum() / n} for name, used_by, mask in rows])
+
+
+def diabetes_type_coding(df: pd.DataFrame, cfg: dict, history: pd.DataFrame | None = None) -> dict:
+    """
+    How the diabetes type is coded in diag_1-diag_3 (D1).
+
+    A visit has a 250.xx code when any diagnosis groups to 'Diabetes'
+    (`diag_groups`). A code is typed when it matches
+    cfg['exclude']['type1_diabetes']['type1_regex'] or ['type2_regex'] (5th
+    digit); 250 and 250.x are untyped. The patient counts come from
+    `filtering.exclude_type1_patients`, over df's encounters only.
+
+    The pipeline classifies a patient on the full raw history, before any
+    other exclusion. Pass that history (e.g. the raw data) to also count
+    df's patients and visits that are mixed on it: the patients
+    exclude_type1_patients keeps with keep_mixed true but drops with
+    keep_mixed false.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe with the raw diagnosis codes.
+    cfg : dict
+        Parsed preprocess.yaml, with exclude.type1_diabetes and
+        grouping.diag_columns keys.
+    history : pd.DataFrame, optional
+        Encounter-level dataframe holding every encounter of df's patients.
+
+    Returns
+    -------
+    dict
+        visits_any_250, visits_typed, visits_untyped_only,
+        type1_only_patients, type1_only_visits, mixed_patients_kept and
+        mixed_visits_kept; with history, also mixed_patients_by_history
+        and mixed_visits_by_history.
+    """
+    tcfg = cfg['exclude']['type1_diabetes']
+    codes = df[cfg['grouping']['diag_columns']].astype(str)
+    typed = codes.apply(lambda s: s.str.match(tcfg['type1_regex']) | s.str.match(tcfg['type2_regex']))
+    any_250 = diag_groups(df, cfg).eq("Diabetes").any(axis=1)
+    any_typed = typed.any(axis=1)
+    _, report = filtering.exclude_type1_patients(df, cfg)
+    result = {
+        "visits_any_250": int(any_250.sum()),
+        "visits_typed": int((any_250 & any_typed).sum()),
+        "visits_untyped_only": int((any_250 & ~any_typed).sum()),
+        **report,
+    }
+    if history is not None:
+        def kept_patients(keep_mixed):
+            # same config with only keep_mixed changed
+            exclude = {**cfg['exclude'], 'type1_diabetes': {**tcfg, 'keep_mixed': keep_mixed}}
+            kept, _ = filtering.exclude_type1_patients(history, {**cfg, 'exclude': exclude})
+            return set(kept['patient_nbr'])
+        mixed = kept_patients(True) - kept_patients(False)
+        in_mixed = df['patient_nbr'].isin(mixed)
+        result["mixed_patients_by_history"] = int(df.loc[in_mixed, 'patient_nbr'].nunique())
+        result["mixed_visits_by_history"] = int(in_mixed.sum())
+    return result

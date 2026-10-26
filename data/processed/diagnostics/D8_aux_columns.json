@@ -1,0 +1,17 @@
+{
+  "change_counts": {
+    "No": 14566,
+    "Ch": 13966
+  },
+  "is_first_visit_sum": 10291,
+  "n_patients": 10291,
+  "first_visit_ok": true,
+  "aux_columns": [
+    "change",
+    "is_first_visit"
+  ],
+  "aux_missing_from_split": [],
+  "aux_in_state": [],
+  "aux_absent_from_state": true,
+  "passed": true
+}

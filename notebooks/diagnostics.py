@@ -1,5 +1,5 @@
 """
-Train-set diagnostics for the open design questions (D1-D6).
+Train-set diagnostics for the open design questions (D1-D8).
 
 Reports numbers only: nothing here changes the data, the config or the
 pipeline. The decisions are made from the output.
@@ -15,9 +15,13 @@ pipeline. The decisions are made from the output.
 - D5 sparse one-hot state columns -> levels to remove or merge.
 - D6 trajectory length and transition count (sliding window, Eq. 3.37)
   -> replay buffer size.
+- D7 prevalence of the binary state flags (cfg['binary_columns'],
+  pipeline decision D5) per split (descriptive).
+- D8 aux columns (cfg['aux_columns'], pipeline decision D6): present for
+  the rewards, absent from the state.
 
-Every statistic is computed on the train split, except D4, which compares
-the three splits. Each function returns its result and writes it to
+Every statistic is computed on the train split, except D4 and D7, which
+compare the three splits. Each function returns its result and writes it to
 <processed_dir>/diagnostics/<id>_<name>.csv (or .json); write_summary
 collects the key numbers and decision rules into SUMMARY.md.
 
@@ -42,6 +46,7 @@ RARE_CHANGE_SHARE = 0.01                # D3: Down + Up share below this is flag
 STRATIFY_ALPHA = 0.05                   # D4: any p < this -> consider stratifying
 RARE_PREVALENCE = 0.001                 # D5: 0 < prevalence < this -> rare
 HORIZON = 3                             # D6: sliding-window horizon H (Eq. 3.37)
+# Table 3.16 value from the 45,416-visit cohort; update after Table 3.16 is revised
 THESIS_REPLAY_BUFFER = 30_263           # D6: thesis Table 3.16
 
 READMITTED_LEVELS = ["NO", ">30", "<30"]
@@ -344,8 +349,86 @@ def trajectory_stats(train: pd.DataFrame, cfg: dict) -> dict:
     return result
 
 
+def binary_state_columns(splits: dict[str, pd.DataFrame], cfg: dict) -> pd.DataFrame:
+    """
+    D7: count and prevalence of every binary state flag, per split (descriptive).
+
+    The flags are cfg['binary_columns'] (missing_data_flag,
+    regimen_change_flag; pipeline decision D5). The extra row 'all_flags'
+    counts the encounters where every flag is 1 (the overlap).
+
+    Parameters
+    ----------
+    splits : dict[str, pd.DataFrame]
+        Split name -> final split.
+    cfg : dict
+        Parsed preprocess.yaml, with a 'binary_columns' key.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per (column, split): column, split, encounters, count,
+        prevalence. Written to D7_binary_flags.csv.
+    """
+    cols = list(cfg['binary_columns'])
+    rows = []
+    for name, df in splits.items():
+        flags = {col: df[col].eq(1) for col in cols}
+        flags["all_flags"] = pd.concat(flags.values(), axis=1).all(axis=1)
+        rows.extend({"column": col, "split": name, "encounters": len(df),
+                     "count": int(mask.sum()), "prevalence": float(mask.mean())}
+                    for col, mask in flags.items())
+    result = pd.DataFrame(rows)
+    result.to_csv(_out_dir(cfg) / "D7_binary_flags.csv", index=False)
+    return result
+
+
+def aux_columns_check(train: pd.DataFrame, cfg: dict) -> dict:
+    """
+    D8: the aux columns are in the split files but not in the state.
+
+    Checks, on train: the value counts of change; is_first_visit sums to
+    the number of patients (exactly one first visit each); and no
+    cfg['aux_columns'] name is in feature_columns.json["state_columns"].
+
+    Parameters
+    ----------
+    train : pd.DataFrame
+        Train split.
+    cfg : dict
+        Parsed preprocess.yaml, with 'aux_columns', 'processed_dir' and
+        'split' keys.
+
+    Returns
+    -------
+    dict
+        change_counts, is_first_visit_sum, n_patients, first_visit_ok,
+        aux_columns, aux_in_state, aux_absent_from_state and passed.
+        Written to D8_aux_columns.json.
+    """
+    aux = list(cfg['aux_columns'])
+    feature_cols = json.loads((Path(cfg['processed_dir']) / "feature_columns.json").read_text())
+    n_patients = int(train[cfg['split']['group_by']].nunique())
+    first_sum = int(train["is_first_visit"].sum())
+    aux_in_state = sorted(set(aux) & set(feature_cols["state_columns"]))
+    result = {
+        "change_counts": {str(k): int(v) for k, v in train["change"].value_counts().items()},
+        "is_first_visit_sum": first_sum,
+        "n_patients": n_patients,
+        "first_visit_ok": first_sum == n_patients,
+        "aux_columns": aux,
+        "aux_missing_from_split": sorted(set(aux) - set(train.columns)),
+        "aux_in_state": aux_in_state,
+        "aux_absent_from_state": not aux_in_state,
+    }
+    result["passed"] = (result["first_visit_ok"] and result["aux_absent_from_state"]
+                        and not result["aux_missing_from_split"])
+    _write_json(result, _out_dir(cfg) / "D8_aux_columns.json")
+    return result
+
+
 def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame,
-                  d5: pd.DataFrame, d6: dict, cfg: dict) -> str:
+                  d5: pd.DataFrame, d6: dict, d7: pd.DataFrame, d8: dict, cfg: dict) -> str:
     """
     Write SUMMARY.md: the key number of each check, its rule, and the
     decision the rule suggests. The suggestion is mechanical; nothing is
@@ -383,6 +466,12 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
     all_zero = d5.loc[d5["all_zero"], "column"].tolist()
     rare = d5.loc[d5["rare"], "column"].tolist()
 
+    # D7
+    prev = d7.pivot(index="column", columns="split", values="prevalence")
+    flag_text = "; ".join(
+        f"{col} " + "/".join(f"{prev.loc[col, s]:.2%}" for s in ("train", "val", "test"))
+        for col in prev.index)
+
     rows = [
         ("D1", "Flat vs factored",
          f"n_distinct={d1['n_distinct']} (of {d1['n_possible']}), K95={d1['K95']}, K99={d1['K99']}",
@@ -418,6 +507,13 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
          "Matches Table 3.16" if d6["matches_thesis"]
          else f"Mismatch ({d6['n_transitions_sliding_window'] - THESIS_REPLAY_BUFFER:+,}): "
               "update Table 3.16 or the transition definition"),
+        ("D7", "Binary state flags", f"prevalence train/val/test: {flag_text}", "descriptive",
+         "Flag prevalence per split, reported only"),
+        ("D8", "Aux columns",
+         f"change {d8['change_counts']}; Σ is_first_visit = {d8['is_first_visit_sum']:,} "
+         f"(patients {d8['n_patients']:,}); aux in state: {d8['aux_in_state'] or 'none'}",
+         "aux columns present, not in state",
+         f"Check passed: {'yes' if d8['passed'] else 'no'}"),
     ]
 
     lines = [

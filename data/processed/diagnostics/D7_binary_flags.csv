@@ -1,0 +1,10 @@
+column,split,encounters,count,prevalence
+missing_data_flag,train,28532,1164,0.04079629889247161
+regimen_change_flag,train,28532,4286,0.15021729987382587
+all_flags,train,28532,293,0.010269171456610122
+missing_data_flag,val,6139,252,0.04104903078677309
+regimen_change_flag,val,6139,949,0.15458543736764946
+all_flags,val,6139,72,0.011728294510506597
+missing_data_flag,test,5971,256,0.04287389047060794
+regimen_change_flag,test,5971,873,0.1462066655501591
+all_flags,test,5971,66,0.011053424886953609
