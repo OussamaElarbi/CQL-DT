@@ -1,10 +1,10 @@
 {
   "change_counts": {
-    "No": 14566,
-    "Ch": 13966
+    "No": 14528,
+    "Ch": 14138
   },
-  "is_first_visit_sum": 10291,
-  "n_patients": 10291,
+  "is_first_visit_sum": 10350,
+  "n_patients": 10350,
   "first_visit_ok": true,
   "aux_columns": [
     "change",

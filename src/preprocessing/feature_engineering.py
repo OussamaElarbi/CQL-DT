@@ -103,7 +103,7 @@ def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
     Rows are first sorted by (patient_nbr, encounter_id), so the output is in
     chronological order per patient. Input must already contain ACTION_COLS:
-    build_action_space (Eq. 3.24-3.28) is called in scripts/preprocess.py,
+    build_action_space (8 drug-level sub-actions, D10) is called in scripts/preprocess.py,
     not here.
 
     1. add_previous_action -> PREV_ACTION_COLS.
@@ -330,8 +330,9 @@ def add_previous_action(
         Encounter-level dataframe, after build_action_space.
     action_cols : list[str], optional
         Sub-action columns, in output order. Defaults to ACTION_COLS
-        (action_metformin ... action_thiazolidinediones). Writes prev_<col>
-        for each (prev_action_metformin ... prev_action_thiazolidinediones).
+        (the 8 drug-level sub-actions, action_metformin ... action_pioglitazone,
+        D10). Writes prev_<col> for each (prev_action_metformin ...
+        prev_action_pioglitazone).
     patient_col, order_col : str
         Patient identifier and chronological ordering columns.
 
@@ -352,7 +353,7 @@ def add_previous_action(
     action_cols = ACTION_COLS if action_cols is None else action_cols
     _require_columns(
         df, {patient_col, order_col, *action_cols},
-        hint="; run the action-space construction (Eq. 3.27) first.",
+        hint="; run action_space.build_action_space first.",
     )
     for col in action_cols:
         if df[col].isna().any():

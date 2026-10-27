@@ -127,47 +127,6 @@ def add_raw_visit_index(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def exclude_same_class_concurrent(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, dict]:
-    """
-    Exclude encounters with two active drugs of the same class, ENCOUNTER-level (D2).
-
-    For each sub-action in cfg['exclude']['same_class_concurrent']['sub_actions'],
-    its drugs are read from cfg['action_space']['sub_actions']. An encounter
-    is dropped if at least min_active_drugs of those drugs have a status
-    other than "No", whatever the labels (Steady + Steady included). Only
-    the encounter is dropped; the patient's other encounters stay.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Encounter-level dataframe with the raw drug columns, after
-        `drop_excluded_medications`.
-    cfg : dict
-        Parsed preprocess.yaml, with exclude.same_class_concurrent and
-        action_space.sub_actions keys.
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of df without the excluded encounters.
-    dict
-        Visits removed per sub-action (<sub_action>_visits), visits flagged
-        by more than one class (overlap_visits) and the total removed with
-        the overlap counted once (total_visits).
-    """
-    scfg = cfg['exclude']['same_class_concurrent']
-    report = {}
-    flagged = pd.DataFrame(index=df.index)
-    for sub_action in scfg['sub_actions']:
-        drugs = cfg['action_space']['sub_actions'][sub_action]
-        flagged[sub_action] = df[drugs].ne("No").sum(axis=1) >= scfg['min_active_drugs']
-        report[f'{sub_action}_visits'] = int(flagged[sub_action].sum())
-    drop = flagged.any(axis=1)
-    report['overlap_visits'] = int((flagged.sum(axis=1) > 1).sum())
-    report['total_visits'] = int(drop.sum())
-    return df[~drop].copy(), report
-
-
 def apply_inclusion_exclusion_criteria(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, list[dict]]:
     """
     Phase 2 - Inclusion / Exclusion, ENCOUNTER-level (Section 3.3.2).
@@ -176,8 +135,7 @@ def apply_inclusion_exclusion_criteria(df: pd.DataFrame, cfg: dict) -> tuple[pd.
     disqualifying condition below, then re-checks the >=2-encounter
     longitudinal requirement on what remains, since some patients may
     drop below the threshold purely because their own excluded encounters
-    are gone. Runs after `exclude_same_class_concurrent`, so step 5 is the
-    last filter of the cohort (D8).
+    are gone. Step 5 is the last filter of the cohort (D8).
 
     1. discharge_disposition_id in cfg['exclude']['discharge_disposition_id']
        -> terminal / hospice / incomplete-stay discharges.

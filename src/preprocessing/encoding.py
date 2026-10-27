@@ -263,10 +263,10 @@ def onehot_encode_state(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, list
 
 def encode_actions(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, list[str]]:
     """
-    One-hot encode the five sub-action columns built by build_action_space.
+    One-hot encode the eight drug-level sub-action columns built by build_action_space (D10).
 
     Each sub-action gets one int8 column per level in
-    cfg['action_space']['status_levels'] (5 x 4 = 20 columns). The
+    cfg['action_space']['status_levels'] (8 x 4 = 32 columns). The
     categorical action_<name> columns are kept, so the joint action index
     for a standard discrete CQL can still be derived without re-running
     the pipeline.
@@ -284,7 +284,7 @@ def encode_actions(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, list[str]
         Copy of df with the indicator columns action_<name>__<level>
         appended.
     list[str]
-        The 20 indicator column names, in sub-action order then level order.
+        The 32 indicator column names, in sub-action order then level order.
 
     Raises
     ------

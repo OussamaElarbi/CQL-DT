@@ -1,26 +1,26 @@
 {
-  "n_rows": 28532,
-  "n_possible": 1024,
-  "n_distinct": 244,
-  "K95": 37,
-  "K99": 104,
-  "n_singletons": 74,
+  "n_rows": 28666,
+  "n_possible": 65536,
+  "n_distinct": 553,
+  "K95": 89,
+  "K99": 294,
+  "n_singletons": 233,
   "by_threshold": {
     "5": {
-      "n_actions_ge_n": 114,
-      "coverage_ge_n": 0.992008972381887
+      "n_actions_ge_n": 193,
+      "coverage_ge_n": 0.9802553547756925
     },
     "10": {
-      "n_actions_ge_n": 77,
-      "coverage_ge_n": 0.9829314453946446
+      "n_actions_ge_n": 118,
+      "coverage_ge_n": 0.9630223958696714
     },
     "20": {
-      "n_actions_ge_n": 59,
-      "coverage_ge_n": 0.9748002243095472
+      "n_actions_ge_n": 87,
+      "coverage_ge_n": 0.949138352054699
     },
     "50": {
-      "n_actions_ge_n": 39,
-      "coverage_ge_n": 0.9545773166970419
+      "n_actions_ge_n": 56,
+      "coverage_ge_n": 0.9155794320798158
     }
   }
 }

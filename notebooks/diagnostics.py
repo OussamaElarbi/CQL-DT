@@ -112,7 +112,7 @@ def joint_action_coverage(train: pd.DataFrame, cfg: dict) -> dict:
     """
     D1: how many joint actions cover the train encounters.
 
-    The joint action is the 5 sub-action levels joined with '|'. The full
+    The joint action is the sub-action levels joined with '|'. The full
     frequency table (joint_action, count, share, cum_share; most frequent
     first, ties by name) is written to D1_joint_action_freq.csv, and the
     returned dict to D1_joint_action_coverage.json.

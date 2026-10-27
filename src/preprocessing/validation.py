@@ -25,8 +25,6 @@ def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
     - No patient is type-1-only (D1), recomputed from diag_1-diag_3 with
       cfg['exclude']['type1_diabetes'] (only checked when keep_mixed is
       true; otherwise no patient may have a type-1 code at all).
-    - No encounter has min_active_drugs or more active (non-"No") drugs in
-      a class listed in cfg['exclude']['same_class_concurrent'] (D2).
     - is_first_visit, missing_data_flag and regimen_change_flag are in
       {0, 1}, and both flags are 0 whenever is_first_visit is 1.
 
@@ -36,8 +34,7 @@ def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
         Encounter-level cohort with the raw diagnosis codes, the raw drug
         columns and the flag columns.
     cfg : dict
-        Parsed preprocess.yaml, with 'exclude', 'grouping' and
-        'action_space' keys.
+        Parsed preprocess.yaml, with 'exclude' and 'grouping' keys.
 
     Raises
     ------
@@ -51,13 +48,6 @@ def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
     bad = t1 & ~t2 if tcfg['keep_mixed'] else t1
     if bad.any():
         raise ValueError(f"{int(bad.sum())} type-1 patients remain after exclude_type1_patients.")
-
-    scfg = cfg['exclude']['same_class_concurrent']
-    for sub_action in scfg['sub_actions']:
-        drugs = cfg['action_space']['sub_actions'][sub_action]
-        n = int((df[drugs].ne("No").sum(axis=1) >= scfg['min_active_drugs']).sum())
-        if n:
-            raise ValueError(f"{n} encounters have >= {scfg['min_active_drugs']} active drugs in {sub_action}.")
 
     for col in FLAG_COLUMNS:
         invalid = set(df[col].unique()) - {0, 1}

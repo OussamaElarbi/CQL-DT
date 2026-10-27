@@ -20,9 +20,7 @@ exclude:
     type2_regex: '^250\.\d[02]$'  # 5th digit 0 or 2 = type II
     keep_mixed: true              # patients with both types are kept
     # codes without a 5th digit (250, 250.x) are untyped and ignored
-  same_class_concurrent:          # D2, encounter level
-    sub_actions: [action_sulfonylureas, action_thiazolidinediones]
-    min_active_drugs: 2           # status != "No"
+  # no same-class exclusion: same-class concurrent visits are kept as recorded (D2 revoked)
 min_encounters_per_patient: 2
 
 grouping:                      # Phase 5 (src/preprocessing/encoding.py)
@@ -66,7 +64,8 @@ onehot_columns: [race, gender, age, admission_type_id, admission_source_id,
                  discharge_disposition_id, diag_1, diag_2, diag_3,
                  A1Cresult, max_glu_serum, prev_readmission_window,
                  prev_action_metformin, prev_action_insulin, prev_action_repaglinide,
-                 prev_action_sulfonylureas, prev_action_thiazolidinediones]
+                 prev_action_glimepiride, prev_action_glyburide, prev_action_glipizide,
+                 prev_action_rosiglitazone, prev_action_pioglitazone]
 scale_columns: [time_in_hospital, num_lab_procedures, num_procedures,
                 number_outpatient, number_emergency, number_inpatient, number_diagnoses,
                 rolling_avg_time_in_hospital]
@@ -106,23 +105,26 @@ kept_medications: &kept_meds
   [metformin, insulin, repaglinide, glimepiride, glyburide,
    glipizide, rosiglitazone, pioglitazone]
 
-action_space:                  # Eq. 3.24-3.28
+action_space:                  # D10: one sub-action per kept drug, no grouping
   status_levels: ["No", Down, Steady, Up]      # "No" quoted: bare No is False in YAML 1.1
-  grouping_priority: {"No": 0, Steady: 1, Down: 2, Up: 3}
-    # pi() in Eq. 3.27/3.28. Used ONLY inside the group max().
-    # After the same_class_concurrent exclusion no class has more than one
-    # active drug, so max() only selects the single active drug; no
-    # within-class conflict remains.
-  sub_actions:                                 # output order
+  sub_actions:                 # output order
     action_metformin: [metformin]
     action_insulin: [insulin]
     action_repaglinide: [repaglinide]
-    action_sulfonylureas: [glimepiride, glyburide, glipizide]
-    action_thiazolidinediones: [rosiglitazone, pioglitazone]
+    action_glimepiride: [glimepiride]
+    action_glyburide: [glyburide]
+    action_glipizide: [glipizide]
+    action_rosiglitazone: [rosiglitazone]
+    action_pioglitazone: [pioglitazone]
+
+drug_classes:                  # metadata for reward rules and EDA; NOT used by the action space (D11)
+  sulfonylureas: [glimepiride, glyburide, glipizide]
+  thiazolidinediones: [rosiglitazone, pioglitazone]
 
 state_exclude:
   - [patient_nbr, encounter_id, readmitted,
      action_metformin, action_insulin, action_repaglinide,
-     action_sulfonylureas, action_thiazolidinediones,
+     action_glimepiride, action_glyburide, action_glipizide,
+     action_rosiglitazone, action_pioglitazone,
      change, is_first_visit]                                  # aux columns (D6)
   # kept_medications not listed: build_action_space drops them

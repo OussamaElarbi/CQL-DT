@@ -56,14 +56,9 @@ MEDICATION_DROP = {
     "diabetesMed": "Describes current action; redundant with action space",
 }
 MEDICATION_KEEP = {
-    "metformin": "Keep",
-    "insulin": "Keep",
-    "repaglinide": "Keep",
-    "glimepiride": "Keep as Sulfonylureas group",
-    "glyburide": "Keep as Sulfonylureas group",
-    "glipizide": "Keep as Sulfonylureas group",
-    "rosiglitazone": "Keep as Thiazolidinediones group",
-    "pioglitazone": "Keep as Thiazolidinediones group",
+    drug: "Keep (own sub-action, D10)"
+    for drug in ["metformin", "insulin", "repaglinide", "glimepiride",
+                 "glyburide", "glipizide", "rosiglitazone", "pioglitazone"]
 }
 
 def cohort_with_raw_columns(
@@ -212,37 +207,33 @@ def medication_selection_table(df: pd.DataFrame) -> pd.DataFrame:
 
 def medication_group_checks(df: pd.DataFrame, cfg: dict) -> dict:
     """
-    Print, per drug class, how often within-class grouping matters (Eq. 3.27-3.28, D2).
+    Print, per drug class, how often two drugs of the class are prescribed together.
 
-    The classes are the cfg['exclude']['same_class_concurrent']['sub_actions']
-    entries of cfg['action_space']['sub_actions'] (sulfonylureas,
-    thiazolidinediones). For each class: encounters by number of active
-    (non-"No") drugs, Up + Down conflicts, Down + Steady (no Up) cases,
-    where a plain ordinal max would hide the Down, and the label
-    combinations of the active drugs in encounters with at least
-    min_active_drugs of them (e.g. "Steady + Up"). Conflicting encounters
-    are listed. Last, the visits D2 removes, from
-    `filtering.exclude_same_class_concurrent`.
+    Descriptive; same-class concurrent visits are kept as recorded (D2
+    revoked), and each drug is its own sub-action (D10). The classes are
+    cfg['drug_classes'] (metadata, D11). For each class: encounters by
+    number of active (non-"No") drugs, Up + Down and Down + Steady (no Up)
+    encounters, and the label combinations of the active drugs in
+    encounters with two or more of them (e.g. "Steady + Up"). Up + Down
+    encounters are listed.
 
     Parameters
     ----------
     df : pd.DataFrame
         Encounter-level dataframe with the raw drug columns.
     cfg : dict
-        Parsed preprocess.yaml, with exclude.same_class_concurrent and
-        action_space.sub_actions keys.
+        Parsed preprocess.yaml, with a 'drug_classes' key.
 
     Returns
     -------
     dict
         'combinations': one row per (class, combination) with its visit
-        count (empty when no encounter has two active drugs in a class);
-        'd2_report': the report of exclude_same_class_concurrent.
+        count; 'concurrent_visits': visits with two or more active drugs,
+        per class and in any class ('union').
     """
-    scfg = cfg['exclude']['same_class_concurrent']
-    combos = []
-    for sub_action in scfg['sub_actions']:
-        drugs = cfg['action_space']['sub_actions'][sub_action]
+    combos, concurrent = [], {}
+    any_class = pd.Series(False, index=df.index)
+    for drug_class, drugs in cfg['drug_classes'].items():
         g = df[drugs]
         n_up = g.eq("Up").sum(axis=1)
         n_down = g.eq("Down").sum(axis=1)
@@ -251,31 +242,32 @@ def medication_group_checks(df: pd.DataFrame, cfg: dict) -> dict:
 
         up_down = (n_up > 0) & (n_down > 0)
         down_steady = (n_down > 0) & (n_steady > 0) & (n_up == 0)
+        multi = n_active >= 2
+        any_class |= multi
+        concurrent[drug_class] = int(multi.sum())
 
-        print(f"\n=== {sub_action} ({', '.join(drugs)}) ===")
+        print(f"\n=== {drug_class} ({', '.join(drugs)}) ===")
         print("Encounters by number of active drugs in the class:")
         print(n_active.value_counts().sort_index().to_string())
-        print(f"Up + Down in same encounter (conflict):      {up_down.sum()}")
-        print("Down + Steady, no Up (resolved to Down by φ; an ordinal max would give Steady): "
-              f"{down_steady.sum()}")
+        print(f"Up + Down in same encounter:      {up_down.sum()}")
+        print(f"Down + Steady, no Up:             {down_steady.sum()}")
         if up_down.any():
             cols = ["patient_nbr", "encounter_id", *drugs]
             print(df.loc[up_down, cols].to_string(index=False))
 
-        multi = g[n_active >= scfg['min_active_drugs']]
-        labels = multi.apply(lambda row: " + ".join(sorted(row[row.ne("No")])), axis=1)
+        labels = g[multi].apply(lambda row: " + ".join(sorted(row[row.ne("No")])), axis=1)
         counts = labels.value_counts()
-        print(f"Encounters with >= {scfg['min_active_drugs']} active drugs: {len(multi)}")
+        print(f"Encounters with >= 2 active drugs (kept as recorded): {multi.sum()}")
         if len(counts):
             print("Label combinations of the active drugs:")
             print(counts.to_string())
-        combos.extend({"class": sub_action, "combination": label, "visits": int(n)}
+        combos.extend({"class": drug_class, "combination": label, "visits": int(n)}
                       for label, n in counts.items())
 
-    _, report = filtering.exclude_same_class_concurrent(df, cfg)
-    print(f"\nVisits removed by D2 (exclude_same_class_concurrent): {report}")
+    concurrent["union"] = int(any_class.sum())
+    print(f"\nSame-class concurrent visits (kept): {concurrent}")
     return {"combinations": pd.DataFrame(combos, columns=["class", "combination", "visits"]),
-            "d2_report": report}
+            "concurrent_visits": concurrent}
 
 
 def diag_groups(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
