@@ -7,6 +7,8 @@ Config is loaded from configs/preprocess.yaml.
 
 import pandas as pd
 
+from src.action_space import PREV_ACTION_COLS
+
 # diagnosis groups split out of Strack et al. (2014) for the rewards (D4)
 REWARD_DIAG_GROUPS = ["HeartFailure", "RenalFailure", "COPD", "Septicaemia"]
 # engineered features removed from the state (D9)
@@ -61,6 +63,58 @@ def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
     print(f"Cohort checks passed: {len(df)} encounters, {df['patient_nbr'].nunique()} patients.")
 
 
+def check_history_masking(df: pd.DataFrame, cfg: dict) -> None:
+    """
+    Check the history masking of flagged visits (D12).
+
+    Run after feature_engineering.add_temporal_features, on the cohort
+    before the split. 'Unknown' is cfg['history_masking']['value'].
+
+    - Rows with missing_data_flag or regimen_change_flag: every
+      prev_action_* is 'Unknown' (D12a).
+    - Rows with missing_data_flag: prev_readmission_window is 'Unknown'
+      (D12b).
+    - Rows with no flag: no prev_action_* is 'Unknown', so 'Unknown' only
+      comes from masking.
+    - Rows with is_first_visit == 1: every prev_action_* and
+      prev_readmission_window is 'NoPriorHistory'.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level cohort with the flag columns, PREV_ACTION_COLS and
+        prev_readmission_window.
+    cfg : dict
+        Parsed preprocess.yaml, with a 'history_masking' key.
+
+    Raises
+    ------
+    ValueError
+        If any check fails.
+    """
+    value = cfg['history_masking']['value']
+    prev_action = df[PREV_ACTION_COLS].astype(object)
+    missing = df['missing_data_flag'] == 1
+    flagged = missing | (df['regimen_change_flag'] == 1)
+    first = df['is_first_visit'] == 1
+
+    checks = {
+        f"flagged rows with a prev_action_* not {value!r}": flagged & prev_action.ne(value).any(axis=1),
+        f"missing_data_flag rows with prev_readmission_window not {value!r}":
+            missing & df['prev_readmission_window'].astype(object).ne(value),
+        f"unflagged rows with a prev_action_* == {value!r}": ~flagged & prev_action.eq(value).any(axis=1),
+        "first visits with history not 'NoPriorHistory'":
+            first & (prev_action.ne("NoPriorHistory").any(axis=1)
+                     | df['prev_readmission_window'].astype(object).ne("NoPriorHistory")),
+    }
+    for name, bad in checks.items():
+        if bad.any():
+            raise ValueError(f"{int(bad.sum())} {name}.")
+
+    print(f"History masking checks passed: {int(flagged.sum())} flagged visits masked "
+          f"({int(missing.sum())} with missing_data_flag).")
+
+
 def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
                        action_cols: list[str], cfg: dict, tol: float = 1e-3) -> None:
     """
@@ -82,6 +136,7 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
     - diag_{1,2,3}__<group> exists for every REWARD_DIAG_GROUPS group (D4).
     - No column starting with a DROPPED_FEATURE_PREFIXES prefix is in a
       split or in state_cols (D9).
+    - prev_action_<drug>__Unknown is in state_cols for every drug (D12a).
 
     Parameters
     ----------
@@ -153,6 +208,11 @@ def check_final_splits(splits: dict[str, pd.DataFrame], state_cols: list[str],
     stale = [col for col in reference + list(state_cols) if col.startswith(DROPPED_FEATURE_PREFIXES)]
     if stale:
         raise ValueError(f"Dropped features (D9) still present: {sorted(set(stale))}")
+
+    unknown_cols = [f"{col}__{cfg['history_masking']['value']}" for col in PREV_ACTION_COLS]
+    missing_unknown = [col for col in unknown_cols if col not in state_cols]
+    if missing_unknown:
+        raise ValueError(f"History-masking columns (D12a) missing from the state: {missing_unknown}")
 
     print(f"Final checks passed: {len(state_cols)} state features, {len(action_cols)} action "
           f"indicators, {len(reference)} columns per split.")

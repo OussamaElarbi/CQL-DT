@@ -71,6 +71,12 @@ scale_columns: [time_in_hospital, num_lab_procedures, num_procedures,
                 rolling_avg_time_in_hospital]
 binary_columns: [missing_data_flag, regimen_change_flag]   # 0/1 state features (D5), not scaled, not one-hot
 aux_columns: [change, is_first_visit]     # kept in the split files for the rewards (D6); never in the state
+history_masking:               # D12: history features replaced on flagged visits
+  value: Unknown
+  rules:
+    prev_action: [missing_data_flag, regimen_change_flag]       # all 8 prev_action_* (D12a)
+    prev_readmission_window: [missing_data_flag]                # D12b
+  # rolling_avg_time_in_hospital: not masked (D12c)
 
 raw_drug_columns: &raw_drugs
   [metformin, repaglinide, nateglinide, chlorpropamide, glimepiride,

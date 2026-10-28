@@ -9,6 +9,9 @@ the current and earlier encounters, so no future information leaks into E_t.
   build_action_space, on the raw drug columns.
 - add_temporal_features: prev_action_*, rolling_avg_time_in_hospital and
   prev_readmission_window. Runs after build_action_space.
+- mask_unreliable_history: sets prev_action_* and prev_readmission_window
+  to 'Unknown' on visits with a data-quality flag (D12). Last step of
+  add_temporal_features.
 add_glycemic_trend and add_comorbidity_trend are kept for traceability but
 are not used in the pipeline (D9).
 
@@ -19,11 +22,12 @@ Output column names are descriptive snake_case; thesis symbols (R_k, a_t,
 import numpy as np
 import pandas as pd
 
-from src.action_space import ACTION_COLS, STATUS_LEVELS
+from src.action_space import ACTION_COLS, PREV_ACTION_COLS, STATUS_LEVELS
 
 GLYCEMIC_TREND_CATEGORIES = ["NotMeasured", "Improving", "Stable", "Worsening"]
 A1C_SEVERITY = {"Norm": 1, ">7": 2, ">8": 3}
-PREV_ACTION_CATEGORIES = ["NoPriorHistory", *STATUS_LEVELS]
+# "Unknown" last so the existing one-hot column order is kept (D12a)
+PREV_ACTION_CATEGORIES = ["NoPriorHistory", *STATUS_LEVELS, "Unknown"]
 COMORBIDITY_TREND_CATEGORIES = ["NoPriorHistory", "AtCeiling", "Increasing", "Stable", "Decreasing"]
 # readmitted label of the previous encounter -> prev_readmission_window level
 PREV_READMISSION_WINDOW_MAP = {"<30": "Within30", ">30": "After30", "NO": "Unknown"}
@@ -109,6 +113,9 @@ def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     1. add_previous_action -> PREV_ACTION_COLS.
     2. add_rolling_avg_time_in_hospital -> rolling_avg_time_in_hospital (R_k).
     3. add_prev_readmission_window on readmitted -> prev_readmission_window.
+    4. mask_unreliable_history -> 'Unknown' in PREV_ACTION_COLS and
+       prev_readmission_window on flagged visits (D12). Needs
+       missing_data_flag and regimen_change_flag (add_data_quality_flags).
 
     a1c_trend (add_glycemic_trend) and comorbidity_trend
     (add_comorbidity_trend) are no longer built (D9): both assume
@@ -120,8 +127,7 @@ def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     df : pd.DataFrame
         Encounter-level dataframe, after filtering and build_action_space.
     cfg : dict
-        Parsed preprocess.yaml. Not used by the current steps; kept so every
-        pipeline step has the same (df, cfg) signature.
+        Parsed preprocess.yaml, with a 'history_masking' key (step 4).
 
     Returns
     -------
@@ -133,7 +139,75 @@ def add_temporal_features(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     df = add_previous_action(df)              # needs action_<name> from the step above
     df = add_rolling_avg_time_in_hospital(df)
     df = add_prev_readmission_window(df)                     # previous encounter's readmitted only
+    df = mask_unreliable_history(df, cfg)                    # after every history feature (D12)
     return df
+
+
+def mask_unreliable_history(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    Replace history features that are unreliable on flagged visits (D12).
+
+    Each cfg['history_masking']['rules'] entry maps a target to a list of
+    flag columns; the target is set to cfg['history_masking']['value']
+    ('Unknown') on rows where any of those flags is 1. The target
+    'prev_action' means every column in PREV_ACTION_COLS; any other key is
+    a column name.
+
+    - D12a: prev_action_* -> 'Unknown' if missing_data_flag == 1 or
+      regimen_change_flag == 1. With a missing admission, the t-1 discharge
+      regimen is not the regimen the patient arrived with; with an
+      out-of-stay regimen change, it is out of date.
+    - D12b: prev_readmission_window -> 'Unknown' if missing_data_flag == 1
+      only. The t-1 label then describes the gap to the missing admission,
+      not to visit t. With regimen_change_flag alone the visits are still
+      adjacent, so the label stays valid. 'Unknown' already means "gap not
+      known" (previous label 'NO').
+    - D12c: rolling_avg_time_in_hospital is not masked. It is numeric (it
+      cannot take 'Unknown') and still averages real stays; both flags are
+      state features, so the network can discount it.
+
+    First visits have both flags at 0, so 'NoPriorHistory' is never masked.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Encounter-level dataframe with the flag columns
+        (add_data_quality_flags) and the target columns (add_previous_action,
+        add_prev_readmission_window).
+    cfg : dict
+        Parsed preprocess.yaml, with a 'history_masking' key.
+
+    Returns
+    -------
+    pd.DataFrame
+        Copy of df, in its original row order, with the target columns
+        masked and kept categorical over their fixed categories.
+
+    Raises
+    ------
+    KeyError
+        If a flag or target column is missing.
+    ValueError
+        If value is not a category of a target column.
+    """
+    mcfg = cfg['history_masking']
+    value = mcfg['value']
+    # fixed categories of every maskable column, so one-hot columns stay identical
+    categories = {'prev_readmission_window': PREV_READMISSION_WINDOW_CATEGORIES,
+                  **{col: PREV_ACTION_CATEGORIES for col in PREV_ACTION_COLS}}
+
+    out = df.copy()
+    for target, flags in mcfg['rules'].items():
+        cols = PREV_ACTION_COLS if target == 'prev_action' else [target]
+        _require_columns(out, [*flags, *cols])
+        mask = out[flags].eq(1).any(axis=1)
+        for col in cols:
+            cats = categories.get(col)
+            if cats is None or value not in cats:
+                raise ValueError(f"{value!r} is not a category of {col}: {cats}")
+            masked = out[col].astype(object).where(~mask, value)
+            out[col] = pd.Categorical(masked, categories=cats)
+    return out
 
 
 def _require_columns(df, cols, hint=""):
@@ -323,6 +397,8 @@ def add_previous_action(
 
     prev_<col> at encounter t is <col> at the patient's
     encounter t-1, or 'NoPriorHistory' at the patient's first encounter.
+    Flagged visits are set to 'Unknown' afterwards by mask_unreliable_history
+    (D12a).
 
     Parameters
     ----------
@@ -463,6 +539,8 @@ def add_prev_readmission_window(
     - 'Within30': previous label '<30'.
     - 'After30': previous label '>30'.
     - 'Unknown': previous label 'NO'.
+    'Unknown' is also set on visits with missing_data_flag == 1 by
+    mask_unreliable_history (D12b).
     Only the previous encounter's label is used. label_col at the current
     encounter E_t is the reward label, so reading it here would leak the
     outcome into the state.

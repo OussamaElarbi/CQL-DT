@@ -34,7 +34,8 @@ def preprocess_data(df, config):
     7. feature_engineering.add_data_quality_flags (D5, D6), then
        validation.check_cohort_rules.
     8. action_space.build_action_space (8 drug-level sub-actions, D10).
-    9. feature_engineering.add_temporal_features (Phase 3).
+    9. feature_engineering.add_temporal_features (Phase 3), then
+       mask_unreliable_history (D12), then validation.check_history_masking.
     10. splitting.split_by_patient (Phase 4).
     11. encoding.apply_grouping, onehot_encode_state, encode_actions (Phase 5).
     12. scaling.fit_scaler on train, scale_features on every split (Phase 6).
@@ -85,6 +86,7 @@ def preprocess_data(df, config):
     validation.check_cohort_rules(df_filtered, config)
     df_filtered = action_space.build_action_space(df_filtered, config)
     df_filtered = feature_engineering.add_temporal_features(df_filtered, config)
+    validation.check_history_masking(df_filtered, config)
 
     # Phase 3 cohort, before splitting/encoding (read by the cohort EDA notebooks)
     out_dir = Path(config['processed_dir'])
