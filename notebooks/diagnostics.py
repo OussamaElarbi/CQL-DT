@@ -20,23 +20,45 @@ pipeline. The decisions are made from the output.
 - D8 aux columns (cfg['aux_columns'], pipeline decision D6): present for
   the rewards, absent from the state.
 
+Reward-design diagnostics (Spec E3; IDs R1-R4 so they do not clash with
+D1-D8 or the decisions D1-D22): how often the Tier-1 reward tells the agent
+what to do, and four candidate causes when it does not.
+
+- R1 how often each rule branch fires (descriptive).
+- R2 where a branch could fire (state condition) vs where it did; the
+  linkage budget (descriptive).
+- R3 how much missing labs block R07 and R17 (descriptive).
+- R4 action variation and the association of the actions with
+  readmission: unadjusted (chi-square, Cramér's V, risk difference and
+  ratio) and adjusted for the state (logistic regression, LR test).
+
 Every statistic is computed on the train split, except D4 and D7, which
-compare the three splits. Each function returns its result and writes it to
-<processed_dir>/diagnostics/<id>_<name>.csv (or .json); write_summary
-collects the key numbers and decision rules into SUMMARY.md.
+compare the three splits, and the R4 validation AUC. Each function returns
+its result and writes it to <processed_dir>/diagnostics/<id>_<name>.csv (or
+.json); write_summary collects the key numbers and decision rules into
+SUMMARY.md.
 
 Input: the final splits after Phases 4-6, as written by scripts/preprocess.py
-(data/processed/<name>/<name>.csv).
+(data/processed/<name>/<name>.csv). R1-R4 also read the Phase 3 cohort
+(preprocessed_data.csv: raw labs, raw ICD-9 codes) and the reward table
+(rewards/rewards.csv, Spec S5), both restricted to the train patients.
 """
 
 import itertools
 import json
+import warnings
 from datetime import date
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import chi2 as chi2_dist
 from scipy.stats import chi2_contingency, norm
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss, roc_auc_score
+
+from src.rewards.tier1 import RULE_VALUES, _linked, rule_state_conditions
 
 # decision-rule thresholds (train_diagnostics_spec.md)
 COVERAGE_LEVELS = (0.95, 0.99)          # D1: K95, K99
@@ -48,6 +70,15 @@ RARE_PREVALENCE = 0.001                 # D5: 0 < prevalence < this -> rare
 HORIZON = 3                             # D6: sliding-window horizon H (Eq. 3.37)
 # Table 3.16 value from the 45,416-visit cohort; update after Table 3.16 is revised
 THESIS_REPLAY_BUFFER = 30_263           # D6: thesis Table 3.16
+
+# reward-design thresholds (Spec E3)
+JOINT_MIN_VISITS = 20                   # R4c: joint regimens seen fewer times are pooled as 'other'
+NEGLIGIBLE_V = 0.1                      # R4: Cramér's V below this -> negligible (Cohen 1988)
+# R4d: Claude's judgement thresholds, not from the literature
+MIN_DELTA_AUC = 0.01                    # ΔAUC below this and ...
+MIN_DELTA_R2 = 0.005                    # ... Δ McFadden R² below this -> no meaningful adjusted association
+Z95 = 1.96                              # R4c: 95% Wald intervals
+LAB_MAR_NOTE = "labs missing at random, unlikely, upper-bound illustration"   # R3 estimate
 
 READMITTED_LEVELS = ["NO", ">30", "<30"]
 CHANGE_LEVELS = ["Down", "Up"]
@@ -427,12 +458,613 @@ def aux_columns_check(train: pd.DataFrame, cfg: dict) -> dict:
     return result
 
 
+# --- Reward-design diagnostics (R1-R4, Spec E3) ----------------------------------
+
+def _fired_branches(rewards: pd.DataFrame) -> pd.DataFrame:
+    """
+    Boolean <rule>- / <rule>+ per visit: some <rule>__<drug> column scores -1 / +1.
+
+    Rules and drugs are read from the <rule>__<drug> columns (rules in
+    column order, the - branch before the +), so the columns match
+    tier1.rule_state_conditions. A visit where two drugs of a rule score
+    -1 and +1 counts for both branches, although the rule total is 0.
+    """
+    rules = {}
+    for col in rewards.columns:
+        rule, _, drug = col.partition("__")
+        if rule in RULE_VALUES and drug:
+            rules.setdefault(rule, []).append(col)
+    return pd.DataFrame({f"{rule}{'+' if value > 0 else '-'}": rewards[cols].eq(value).any(axis=1)
+                         for rule, cols in rules.items()
+                         for value in sorted(RULE_VALUES[rule] - {0})})
+
+
+def _align(rewards: pd.DataFrame, encounter_ids: pd.Series) -> pd.DataFrame:
+    """rewards in the order of encounter_ids, with a fresh RangeIndex; raises if an id is missing."""
+    missing = set(encounter_ids) - set(rewards['encounter_id'])
+    if missing:
+        raise KeyError(f"{len(missing)} encounter_id(s) missing from rewards.")
+    return rewards.set_index('encounter_id').loc[encounter_ids].reset_index()
+
+
+def reward_coverage(rewards_tr: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    R1: how often the Tier-1 rules fire on train visits (descriptive).
+
+    - branch: visits where each branch fires (_fired_branches);
+    - visit: visits with any rule != 0 (any <rule>__<drug> != 0, so a
+      visit whose R14 drugs net out to 0 counts), any penalty, any reward,
+      and both a penalty and a reward;
+    - tier1: the distribution of the tier1 sum.
+
+    Parameters
+    ----------
+    rewards_tr : pd.DataFrame
+        rewards.csv rows of the train patients.
+    cfg : dict
+        Parsed preprocess.yaml, with 'processed_dir'.
+
+    Returns
+    -------
+    pd.DataFrame
+        section, item, visits, share (of train visits). Written to
+        R1_reward_coverage.csv.
+    """
+    fired = _fired_branches(rewards_tr)
+    penalty = fired[[b for b in fired if b.endswith("-")]].any(axis=1)
+    reward = fired[[b for b in fired if b.endswith("+")]].any(axis=1)
+    visit = {"any rule != 0": fired.any(axis=1), "any penalty": penalty, "any reward": reward,
+             "penalty and reward": penalty & reward}
+    tier1 = rewards_tr['tier1'].value_counts().sort_index()
+
+    rows = ([("branch", b, int(fired[b].sum())) for b in fired]
+            + [("visit", name, int(mask.sum())) for name, mask in visit.items()]
+            + [("tier1", f"{value:+d}" if value else "0", int(count)) for value, count in tier1.items()])
+    result = pd.DataFrame(rows, columns=["section", "item", "visits"])
+    result["share"] = result["visits"] / len(rewards_tr)
+    result.to_csv(_out_dir(cfg) / "R1_reward_coverage.csv", index=False)
+    return result
+
+
+def rule_eligibility(cohort_tr: pd.DataFrame, rewards_tr: pd.DataFrame, rule_cfg: dict,
+                     cfg: dict) -> pd.DataFrame:
+    """
+    R2: where each branch could fire (state condition) vs where it did (descriptive).
+
+    Eligible = tier1.rule_state_conditions: the state part of the
+    branch condition, true where some action would make it fire. Fired =
+    _fired_branches on rewards.csv. Totals: visits where any penalty
+    (reward) branch is eligible, and where any fired. Linkage budget (D17):
+    first visits, flagged visits (not first, some
+    linked_requires.zero_flags flag set) and linked visits; the three
+    partition the train visits.
+
+    Parameters
+    ----------
+    cohort_tr : pd.DataFrame
+        Phase 3 cohort rows of the train patients.
+    rewards_tr : pd.DataFrame
+        rewards.csv rows of the train patients.
+    rule_cfg : dict
+        Reward config merged by src.rewards.build.rule_config.
+    cfg : dict
+        Parsed preprocess.yaml, with 'processed_dir'.
+
+    Returns
+    -------
+    pd.DataFrame
+        section, item, visits (eligible, or the linkage count), share (of
+        train visits), fired, fired_share_of_eligible. Written to
+        R2_rule_eligibility.csv.
+
+    Raises
+    ------
+    ValueError
+        If a branch fires on a visit where it is not eligible.
+    """
+    cohort_tr = cohort_tr.reset_index(drop=True)
+    eligible = rule_state_conditions(cohort_tr, rule_cfg)
+    fired = _fired_branches(_align(rewards_tr, cohort_tr['encounter_id']))[eligible.columns]
+    outside = (fired & ~eligible).sum()
+    if outside.any():
+        raise ValueError(f"Branches fire where not eligible: {outside[outside > 0].to_dict()}")
+
+    pairs = {b: (eligible[b], fired[b]) for b in eligible}
+    for sign, name in (("-", "any penalty"), ("+", "any reward")):
+        cols = [b for b in eligible if b.endswith(sign)]
+        pairs[name] = (eligible[cols].any(axis=1), fired[cols].any(axis=1))
+    first = cohort_tr['is_first_visit'].eq(1)
+    linked = _linked(cohort_tr, rule_cfg)
+    linkage = {"first visits": first, "flagged visits": ~first & ~linked, "linked visits": linked}
+
+    rows = ([{"section": "branch" if name in eligible else "total", "item": name,
+              "visits": int(e.sum()), "fired": int(f.sum())} for name, (e, f) in pairs.items()]
+            + [{"section": "linkage", "item": name, "visits": int(mask.sum())}
+               for name, mask in linkage.items()])
+    result = pd.DataFrame(rows)
+    result.insert(3, "share", result["visits"] / len(cohort_tr))
+    result["fired_share_of_eligible"] = result["fired"] / result["visits"].where(result["section"] != "linkage")
+    result.to_csv(_out_dir(cfg) / "R2_rule_eligibility.csv", index=False)
+    return result
+
+
+def lab_dependence(cohort_tr: pd.DataFrame, rewards_tr: pd.DataFrame, rule_cfg: dict,
+                   cfg: dict) -> pd.DataFrame:
+    """
+    R3: how much missing labs block R07 and R17 (descriptive, plus one estimate).
+
+    - labs: A1C measured, glucose measured, either (A1Cresult /
+      max_glu_serum != 'None').
+    - R07: insulin-Up visits split into R07 fires / a lab measured but
+      not high / no lab measured (R07 cannot be evaluated, D18).
+    - R17: for each R17 drug and for any of them, Up visits split into
+      R17 fires / A1C measured but not controlled (not Norm, or glucose
+      high) / A1C not measured.
+    - estimate: R07 firings if every insulin-Up visit had a lab = (share
+      high among measured insulin-Up visits) x (insulin-Up visits). It
+      assumes the labs are missing at random (LAB_MAR_NOTE), so it is an
+      upper-bound illustration, not a result.
+
+    The high / controlled conditions are tier1.rule_state_conditions
+    (R07+, R17-); the firings are checked against rewards.csv.
+
+    Parameters
+    ----------
+    cohort_tr : pd.DataFrame
+        Phase 3 cohort rows of the train patients.
+    rewards_tr : pd.DataFrame
+        rewards.csv rows of the train patients.
+    rule_cfg : dict
+        Reward config merged by src.rewards.build.rule_config.
+    cfg : dict
+        Parsed preprocess.yaml, with 'processed_dir'.
+
+    Returns
+    -------
+    pd.DataFrame
+        section, item, visits, share, share_of (the denominator of share),
+        note. Written to R3_lab_dependence.csv.
+
+    Raises
+    ------
+    ValueError
+        If the firings recomputed from the labs differ from rewards.csv.
+    """
+    cohort_tr = cohort_tr.reset_index(drop=True)
+    rewards = _align(rewards_tr, cohort_tr['encounter_id'])
+    state = rule_state_conditions(cohort_tr, rule_cfg)
+    a1c = cohort_tr['A1Cresult'].astype(object).ne("None")
+    glu = cohort_tr['max_glu_serum'].astype(object).ne("None")
+    up = {d: cohort_tr[f"action_{d}"].astype(object).eq("Up")
+          for d in ["insulin", *rule_cfg['tier1']['rules']['R17']]}
+
+    rows = []
+
+    def add(section, item, mask_or_value, base, base_name, note=""):
+        value = int(mask_or_value.sum()) if isinstance(mask_or_value, pd.Series) else mask_or_value
+        rows.append({"section": section, "item": item, "visits": value,
+                     "share": value / base if base else np.nan, "share_of": base_name, "note": note})
+
+    n = len(cohort_tr)
+    for name, mask in {"A1C measured": a1c, "glucose measured": glu, "either measured": a1c | glu}.items():
+        add("labs", name, mask, n, "train visits")
+
+    def split(section, drug_up, condition, measured, rule, scored):
+        """Up visits -> fires / measured, condition not met / not measured; firings checked vs scored."""
+        fires = drug_up & condition
+        if not fires.equals(scored):
+            raise ValueError(f"{section}: {int(fires.sum())} firings from the labs, "
+                             f"{int(scored.sum())} in rewards.csv.")
+        total = int(drug_up.sum())
+        add(section, "Up visits", drug_up, n, "train visits")
+        add(section, f"{rule} fires", fires, total, "Up visits")
+        add(section, "measured, condition not met", drug_up & measured & ~condition, total, "Up visits")
+        add(section, "not measured", drug_up & ~measured, total, "Up visits")
+        return fires, total
+
+    r07, n_up = split("R07: insulin", up["insulin"], state["R07+"], a1c | glu, "R07",
+                      rewards['R07__insulin'].eq(1))
+    r17_drugs = rule_cfg['tier1']['rules']['R17']
+    for d in r17_drugs:
+        split(f"R17: {d}", up[d], state["R17-"], a1c, "R17", rewards[f"R17__{d}"].eq(-1))
+    split("R17: any drug", pd.concat([up[d] for d in r17_drugs], axis=1).any(axis=1),
+          state["R17-"], a1c, "R17", rewards[[f"R17__{d}" for d in r17_drugs]].eq(-1).any(axis=1))
+
+    n_measured = int((up["insulin"] & (a1c | glu)).sum())
+    share_high = int(r07.sum()) / n_measured
+    add("estimate", "R07 share high among measured insulin-Up", int(r07.sum()), n_measured,
+        "measured insulin-Up visits", LAB_MAR_NOTE)
+    add("estimate", "R07 firings if every insulin-Up visit had a lab", round(share_high * n_up), n_up,
+        "Up visits", LAB_MAR_NOTE)
+
+    result = pd.DataFrame(rows)
+    result.to_csv(_out_dir(cfg) / "R3_lab_dependence.csv", index=False)
+    return result
+
+
+def _association(levels: pd.Series, y: pd.Series) -> dict:
+    """
+    Chi-square test of levels x y (uncorrected) and three V statistics.
+
+    k = min(rows, cols) after dropping all-zero rows and columns:
+    cramers_v = sqrt(chi2 / (n (k-1))); noise_floor_v0 = sqrt(df / (n (k-1))),
+    the V expected with no association (E[chi2] = df); excess_v =
+    sqrt(max(chi2 - df, 0) / (n (k-1))), the association left after
+    removing what chance alone produces.
+    """
+    table = pd.crosstab(levels, y)
+    table = table.loc[table.sum(axis=1) > 0, table.sum(axis=0) > 0]
+    n, k = int(table.to_numpy().sum()), min(table.shape)
+    chi2, p_value, dof, _ = chi2_contingency(table, correction=False)
+    scale = n * (k - 1)
+    return {"n": n, "levels": table.shape[0], "k": k, "chi2": chi2, "df": int(dof), "p_value": p_value,
+            "cramers_v": np.sqrt(chi2 / scale), "noise_floor_v0": np.sqrt(dof / scale),
+            "excess_v": np.sqrt(max(chi2 - dof, 0) / scale)}
+
+
+def _lt30_rates(levels: pd.Series, lt30: pd.Series, order: list | None = None) -> pd.DataFrame:
+    """Visits, <30 count and <30 rate per level (in order if given, else most frequent first)."""
+    out = lt30.groupby(levels).agg(visits="size", lt30="sum")
+    out = out.reindex([lvl for lvl in order if lvl in out.index]) if order else \
+        out.sort_values("visits", ascending=False)
+    out["rate_lt30"] = out["lt30"] / out["visits"]
+    return out.rename_axis("level").reset_index()
+
+
+def _risk_2x2(exposed: pd.Series, event: pd.Series) -> dict:
+    """
+    Risk difference and risk ratio of event, exposed vs not, with 95% Wald CIs.
+
+    RD = p1 - p0 ± Z95 sqrt(p1(1-p1)/n1 + p0(1-p0)/n0);
+    RR = p1 / p0, CI exp(ln RR ± Z95 sqrt(1/a - 1/n1 + 1/c - 1/n0)), with
+    a, c the events among the exposed and the unexposed.
+    """
+    n1, n0 = int(exposed.sum()), int((~exposed).sum())
+    a, c = int((event & exposed).sum()), int((event & ~exposed).sum())
+    p1, p0 = a / n1, c / n0
+    se_rd = np.sqrt(p1 * (1 - p1) / n1 + p0 * (1 - p0) / n0)
+    se_log_rr = np.sqrt(1 / a - 1 / n1 + 1 / c - 1 / n0)
+    rr = p1 / p0
+    return {"n1": n1, "events1": a, "p1": p1, "n0": n0, "events0": c, "p0": p0,
+            "rd": p1 - p0, "rd_lo": p1 - p0 - Z95 * se_rd, "rd_hi": p1 - p0 + Z95 * se_rd,
+            "rr": rr, "rr_lo": rr * np.exp(-Z95 * se_log_rr), "rr_hi": rr * np.exp(Z95 * se_log_rr)}
+
+
+def _decode_onehot(df: pd.DataFrame, col: str) -> pd.Series:
+    """The level of col from its one-hot state columns <col>__<level> (exactly one 1 per row)."""
+    onehot = [c for c in df.columns if c.startswith(f"{col}__")]
+    values = df[onehot].to_numpy()
+    if not (values.sum(axis=1) == 1).all():
+        raise ValueError(f"{col}: one-hot rows without exactly one 1.")
+    return pd.Series(np.asarray([c.removeprefix(f"{col}__") for c in onehot], dtype=object)
+                     [values.argmax(axis=1)], index=df.index, name=col)
+
+
+def _adjusted_logit(train: pd.DataFrame, val: pd.DataFrame, feature_cols: dict) -> pd.DataFrame:
+    """
+    R4d: do the actions improve a state-only model of <30 readmission?
+
+    M0 = the state columns; M1 = M0 plus the action indicators other than
+    __No ('No' is the reference level). Both are unpenalised logistic
+    regressions fit on train. LL = -n log_loss (unnormalised); LR =
+    2 (LL1 - LL0) ~ chi2 with df = number of action indicators; McFadden
+    R² = 1 - LL / LL_null, LL_null from the train <30 rate. AUC on val.
+    """
+    state = list(feature_cols['state_columns'])
+    actions = [c for c in feature_cols['action_indicator_columns'] if not c.endswith("__No")]
+    y_tr = train['readmitted'].astype(str).eq("<30").to_numpy()
+    y_va = val['readmitted'].astype(str).eq("<30").to_numpy()
+    n = len(y_tr)
+    ll_null = -n * log_loss(y_tr, np.full(n, y_tr.mean()))
+
+    rows = {}
+    for name, cols in (("M0", state), ("M1", state + actions)):
+        # C=inf: unpenalised fit, the same as penalty=None (deprecated since sklearn 1.8);
+        # sklearn 1.8 still warns that it treats C=inf as penalty=None, which is the intent
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Setting penalty=None", category=UserWarning)
+            model = LogisticRegression(C=np.inf, max_iter=5000).fit(train[cols], y_tr)
+        ll = -n * log_loss(y_tr, model.predict_proba(train[cols])[:, 1])
+        rows[name] = {"n_features": len(cols), "log_lik": ll, "mcfadden_r2": 1 - ll / ll_null,
+                      "val_auc": roc_auc_score(y_va, model.predict_proba(val[cols])[:, 1]),
+                      "converged": bool(model.n_iter_[0] < model.max_iter)}
+    m0, m1 = rows["M0"], rows["M1"]
+    lr = 2 * (m1["log_lik"] - m0["log_lik"])
+    delta_auc, delta_r2 = m1["val_auc"] - m0["val_auc"], m1["mcfadden_r2"] - m0["mcfadden_r2"]
+    rows["M1 - M0"] = {"n_features": len(actions), "log_lik": m1["log_lik"] - m0["log_lik"],
+                       "mcfadden_r2": delta_r2, "val_auc": delta_auc,
+                       "lr_stat": lr, "lr_df": len(actions), "lr_p": chi2_dist.sf(lr, len(actions)),
+                       "meaningful": not (delta_auc < MIN_DELTA_AUC and delta_r2 < MIN_DELTA_R2)}
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("model")
+
+
+def action_variation_and_outcome(train: pd.DataFrame, val: pd.DataFrame, cohort_tr: pd.DataFrame,
+                                 feature_cols: dict, cfg: dict) -> dict[str, pd.DataFrame]:
+    """
+    R4: is there anything for the agent to learn from the actions?
+
+    (a) variation: visits with no Up/Down in any drug, the change share
+    (Down + Up) per drug, distinct joint actions and the share of the most
+    common one and the top 5.
+    (b, c) outcome: for each drug, any dose change (Up/Down in some drug)
+    and the joint regimen (seen in >= JOINT_MIN_VISITS visits, the rest
+    'other'), the action level x readmitted (NO / >30 / <30) table:
+    chi-square, Cramér's V, noise floor V0 and excess V (_association),
+    and the <30 rate per level. Comparators, with the same statistics:
+    discharge_disposition_id and diag_1 as grouped in the state, and
+    number_inpatient in quartiles of equal size (ranks with ties broken by
+    row order, because 0 and 1 alone cover more than half of the visits;
+    the V of this comparator depends on that tie order). 2x2
+    risk difference and ratio of <30 for insulin Up vs other and any
+    change vs none (_risk_2x2). These are unadjusted associations, not
+    causal effects (confounding by indication).
+    (d) adjusted: _adjusted_logit.
+
+    Parameters
+    ----------
+    train, val : pd.DataFrame
+        Final splits, with the action_<drug> columns (ensure_action_columns).
+    cohort_tr : pd.DataFrame
+        Phase 3 cohort rows of the train patients, in train row order (for
+        the raw number_inpatient).
+    feature_cols : dict
+        feature_columns.json.
+    cfg : dict
+        Parsed preprocess.yaml, with 'action_space' and 'processed_dir'.
+
+    Returns
+    -------
+    dict[str, pd.DataFrame]
+        variation (item, visits, share) -> R4_action_variation.csv;
+        rates (table, level, visits, lt30, rate_lt30) -> R4_outcome_by_action.csv;
+        association (one row per table) -> R4_association.csv;
+        risk (one row per 2x2 table) -> R4_risk_2x2.csv;
+        logit (M0, M1, M1 - M0) -> R4_adjusted_logit.csv.
+
+    Raises
+    ------
+    ValueError
+        If cohort_tr is not in train row order.
+    """
+    if not np.array_equal(train['encounter_id'].to_numpy(), cohort_tr['encounter_id'].to_numpy()):
+        raise ValueError("cohort_tr must have the train encounter_ids in train row order.")
+    acfg = cfg['action_space']
+    cols, levels = list(acfg['sub_actions']), list(acfg['status_levels'])
+    acts = train[cols].astype(str)
+    y = train['readmitted'].astype(str)
+    lt30 = y.eq("<30")
+    n = len(train)
+
+    # (a)
+    changed = acts.isin(CHANGE_LEVELS)
+    any_change = changed.any(axis=1)
+    joint = acts.agg("|".join, axis=1)
+    counts = joint.value_counts()
+    variation = pd.DataFrame(
+        [("no Up/Down in any drug", int((~any_change).sum()))]
+        + [(f"change share: {c.removeprefix('action_')}", int(changed[c].sum())) for c in cols]
+        + [("distinct joint actions", len(counts)),
+           (f"most common joint action: {counts.index[0]}", int(counts.iloc[0])),
+           ("top 5 joint actions", int(counts.iloc[:5].sum()))],
+        columns=["item", "visits"])
+    variation["share"] = (variation["visits"] / n).where(variation["item"] != "distinct joint actions")
+
+    # (b, c)
+    change_label = any_change.map({True: "change", False: "no change"})
+    tables = {
+        **{f"drug: {c.removeprefix('action_')}": (acts[c], "action", levels) for c in cols},
+        "any dose change": (change_label, "action", ["no change", "change"]),
+        "joint regimen": (joint.where(joint.map(counts) >= JOINT_MIN_VISITS, "other"), "action", None),
+        "discharge_disposition_id": (_decode_onehot(train, "discharge_disposition_id"), "comparator", None),
+        "diag_1 group": (_decode_onehot(train, "diag_1"), "comparator", None),
+        "number_inpatient quartile": (
+            pd.qcut(cohort_tr['number_inpatient'].rank(method="first"), 4,
+                    labels=["Q1", "Q2", "Q3", "Q4"]).astype(str).set_axis(train.index),
+            "comparator", ["Q1", "Q2", "Q3", "Q4"]),
+    }
+    association = pd.DataFrame([{"table": name, "kind": kind, **_association(lv, y)}
+                                for name, (lv, kind, _) in tables.items()])
+    association["negligible"] = association["cramers_v"] < NEGLIGIBLE_V
+    rates = pd.concat([_lt30_rates(lv, lt30, order).assign(table=name)
+                       for name, (lv, _, order) in tables.items()], ignore_index=True)
+    rates = rates[["table", "level", "visits", "lt30", "rate_lt30"]]
+    risk = pd.DataFrame([
+        {"comparison": "insulin Up vs other", **_risk_2x2(acts['action_insulin'].eq("Up"), lt30)},
+        {"comparison": "any change vs none", **_risk_2x2(any_change, lt30)},
+    ])
+
+    # (d)
+    logit = _adjusted_logit(train, val, feature_cols)
+
+    out = _out_dir(cfg)
+    variation.to_csv(out / "R4_action_variation.csv", index=False)
+    rates.to_csv(out / "R4_outcome_by_action.csv", index=False)
+    association.to_csv(out / "R4_association.csv", index=False)
+    risk.to_csv(out / "R4_risk_2x2.csv", index=False)
+    logit.to_csv(out / "R4_adjusted_logit.csv")
+    return {"variation": variation, "rates": rates, "association": association, "risk": risk,
+            "logit": logit}
+
+
+# --- R1-R4 charts (saved next to the tables as .png) -----------------------------
+
+def plot_reward_coverage(r1: pd.DataFrame, cfg: dict) -> plt.Figure:
+    """R1: visits with the penalty and the reward branch firing, per rule."""
+    branch = r1[r1["section"] == "branch"].copy()
+    branch["rule"], branch["sign"] = branch["item"].str[:-1], branch["item"].str[-1]
+    table = branch.pivot(index="rule", columns="sign", values="visits").reindex(
+        branch["rule"].unique()).reindex(columns=["-", "+"]).fillna(0)
+    fig, ax = plt.subplots(figsize=(8, 3.5))
+    x = np.arange(len(table))
+    ax.bar(x - 0.2, table["-"], 0.4, label="penalty (−1)", color="#c0504d")
+    ax.bar(x + 0.2, table["+"], 0.4, label="reward (+1)", color="#4f81bd")
+    ax.set_xticks(x, table.index)
+    ax.set_ylabel("train visits")
+    ax.set_title("R1: visits where each rule branch fires")
+    ax.legend(frameon=False)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(_out_dir(cfg) / "R1_reward_coverage.png", dpi=150)
+    return fig
+
+
+def plot_rule_eligibility(r2: pd.DataFrame, cfg: dict) -> plt.Figure:
+    """R2: eligible visits (light) with the fired visits (dark) drawn over them, per branch."""
+    branch = r2[r2["section"] == "branch"].iloc[::-1]
+    fig, ax = plt.subplots(figsize=(8, 3.8))
+    y = np.arange(len(branch))
+    ax.barh(y, branch["visits"], color="#d9d9d9", label="eligible (state allows it)")
+    ax.barh(y, branch["fired"], color="#404040", label="fired")
+    for yi, (e, f) in zip(y, branch[["visits", "fired"]].to_numpy().astype(int)):
+        ax.text(e, yi, f"  {f:,} / {e:,}", va="center", fontsize=8)
+    ax.set_yticks(y, branch["item"])
+    ax.set_xlabel("train visits")
+    ax.set_title("R2: where a rule could act vs where it did")
+    ax.legend(frameon=False, loc="lower right")
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.set_xlim(0, branch["visits"].max() * 1.25)
+    fig.tight_layout()
+    fig.savefig(_out_dir(cfg) / "R2_rule_eligibility.png", dpi=150)
+    return fig
+
+
+def plot_lab_dependence(r3: pd.DataFrame, cfg: dict) -> plt.Figure:
+    """R3: Up visits of insulin (R07) and of any R17 drug, split by rule outcome and lab status."""
+    parts = ["fires", "measured, condition not met", "not measured"]
+    colors = ["#4f81bd", "#a6a6a6", "#c0504d"]
+    sections = ["R07: insulin", "R17: any drug"]
+    fig, ax = plt.subplots(figsize=(8, 2.4))
+    for yi, section in enumerate(sections):
+        rows = r3[(r3["section"] == section) & (r3["share_of"] == "Up visits")]
+        left = 0.0
+        for part, color, (_, row) in zip(parts, colors, rows.iterrows()):
+            ax.barh(yi, row["share"], left=left, color=color, label=part if yi == 0 else None)
+            if row["share"] > 0.04:
+                ax.text(left + row["share"] / 2, yi, f"{row['visits']:,}", ha="center", va="center",
+                        color="white", fontsize=8)
+            left += row["share"]
+    ax.set_yticks(range(len(sections)), [f"{s} Up" for s in sections])
+    ax.set_xlim(0, 1)
+    ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+    ax.set_title("R3: Up visits by rule outcome and lab status")
+    ax.legend(frameon=False, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.25))
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(_out_dir(cfg) / "R3_lab_dependence.png", dpi=150)
+    return fig
+
+
+def plot_action_outcome(r4: dict, cfg: dict) -> plt.Figure:
+    """R4: <30 rate by insulin level and by any change (left); Cramér's V vs noise floor (right)."""
+    rates, assoc = r4["rates"], r4["association"]
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4), gridspec_kw={"width_ratios": [1, 1.6]})
+
+    shown = rates[rates["table"].isin(["drug: insulin", "any dose change"])]
+    labels = [f"insulin {lv}" if t == "drug: insulin" else lv for t, lv in shown[["table", "level"]].to_numpy()]
+    se = np.sqrt(shown["rate_lt30"] * (1 - shown["rate_lt30"]) / shown["visits"])
+    left.bar(labels, shown["rate_lt30"], yerr=Z95 * se, color="#4f81bd", capsize=3)
+    left.axhline((rates.loc[rates["table"] == "any dose change", "lt30"].sum()
+                  / rates.loc[rates["table"] == "any dose change", "visits"].sum()),
+                 color="black", lw=0.8, ls="--", label="train <30 rate")
+    left.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+    left.set_ylabel("<30-day readmission (95% CI)")
+    left.tick_params(axis="x", rotation=45)
+    left.set_ylim(0, left.get_ylim()[1] * 1.15)
+    left.legend(frameon=False, loc="upper left")
+    left.set_title("Raw <30 rate by action")
+
+    assoc = assoc.iloc[::-1]
+    y = np.arange(len(assoc))
+    colors = np.where(assoc["kind"] == "action", "#4f81bd", "#a6a6a6")
+    right.barh(y, assoc["cramers_v"], color=colors)
+    right.scatter(assoc["noise_floor_v0"], y, marker="|", s=150, color="black", zorder=3,
+                  label="noise floor V₀")
+    right.axvline(NEGLIGIBLE_V, color="#c0504d", lw=0.8, ls="--", label=f"V = {NEGLIGIBLE_V} (negligible below)")
+    right.set_yticks(y, assoc["table"])
+    right.set_xlabel("Cramér's V with readmitted (NO / >30 / <30)")
+    right.legend(frameon=False, loc="upper right", fontsize=8)
+    right.set_title("Association: actions (blue) vs comparators (grey)")
+    for ax in (left, right):
+        ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(_out_dir(cfg) / "R4_action_outcome.png", dpi=150)
+    return fig
+
+
+def reward_summary_rows(r1: pd.DataFrame, r2: pd.DataFrame, r3: pd.DataFrame,
+                        r4: dict) -> list[tuple[str, ...]]:
+    """
+    SUMMARY.md rows for R1-R4 (pass to write_summary as extra_rows).
+
+    R1-R3 are descriptive. R4's rule: every action table with Cramér's V <
+    NEGLIGIBLE_V -> negligible association.
+    """
+    def get(df, section, item, col="visits"):
+        return df.loc[(df["section"] == section) & (df["item"] == item), col].iloc[0]
+
+    # R1
+    n = int(get(r1, "visit", "any rule != 0") / get(r1, "visit", "any rule != 0", "share"))
+    r1_text = (f"any rule ≠ 0: {get(r1, 'visit', 'any rule != 0'):,} "
+               f"({get(r1, 'visit', 'any rule != 0', 'share'):.1%} of {n:,}); "
+               f"penalty {get(r1, 'visit', 'any penalty'):,}, reward {get(r1, 'visit', 'any reward'):,}, "
+               f"both {get(r1, 'visit', 'penalty and reward'):,}")
+
+    # R2
+    tot = r2.set_index("item")
+    r2_text = "; ".join(
+        [f"{name} eligible {tot.loc[name, 'visits']:,} ({tot.loc[name, 'share']:.1%}), "
+         f"fired {tot.loc[name, 'fired']:,.0f}" for name in ("any penalty", "any reward")]
+        + [f"linked {tot.loc['linked visits', 'visits']:,} ({tot.loc['linked visits', 'share']:.1%})"])
+
+    # R3
+    labs = "/".join(f"{get(r3, 'labs', item, 'share'):.1%}"
+                    for item in ("A1C measured", "glucose measured", "either measured"))
+    r3_text = (f"insulin-Up visits without a lab: {get(r3, 'R07: insulin', 'not measured'):,} of "
+               f"{get(r3, 'R07: insulin', 'Up visits'):,} "
+               f"({get(r3, 'R07: insulin', 'not measured', 'share'):.1%}); "
+               f"A1C/glucose/either measured {labs}")
+
+    # R4
+    variation, assoc, risk, logit = r4["variation"], r4["association"].set_index("table"), \
+        r4["risk"].set_index("comparison"), r4["logit"]
+    action = assoc[assoc["kind"] == "action"]
+    top_drug = action.filter(like="drug: ", axis=0)["cramers_v"].idxmax()
+    joint = assoc.loc["joint regimen"]
+
+    def rd(name):
+        r = risk.loc[name]
+        return (f"RD {r['rd'] * 100:+.2f} pp [{r['rd_lo'] * 100:.2f}, {r['rd_hi'] * 100:.2f}], "
+                f"RR {r['rr']:.2f} [{r['rr_lo']:.2f}, {r['rr_hi']:.2f}]")
+
+    delta = logit.loc["M1 - M0"]
+    r4_text = (f"no Up/Down {variation['share'].iloc[0]:.1%}; V {top_drug.removeprefix('drug: ')} "
+               f"{action.loc[top_drug, 'cramers_v']:.3f} (max per drug), any change "
+               f"{assoc.loc['any dose change', 'cramers_v']:.3f}, joint regimen {joint['cramers_v']:.3f} "
+               f"vs floor {joint['noise_floor_v0']:.3f} (excess {joint['excess_v']:.3f}); "
+               f"insulin Up vs other: {rd('insulin Up vs other')}; any change vs none: "
+               f"{rd('any change vs none')}; adjusted ΔAUC {delta['val_auc']:+.4f}, "
+               f"ΔR² {delta['mcfadden_r2']:+.4f}")
+    negligible = action["negligible"].all()
+
+    return [
+        ("R1", "How often does Tier-1 fire?", r1_text, "descriptive", "Report in Chapter 3; supports L13"),
+        ("R2", "Where could rules act?", r2_text, "descriptive", "\"Fence vs signpost\" figure"),
+        ("R3", "Do missing labs block rules?", r3_text, "descriptive", "Report as a limitation (L08)"),
+        ("R4", "Do actions carry outcome signal?", r4_text,
+         f"V < {NEGLIGIBLE_V} (Cohen 1988, pre-2019) → \"negligible association\"",
+         "Negligible association: supports the non-inferiority framing" if negligible
+         else f"Non-negligible V: {', '.join(action.index[~action['negligible']])}; revisit the framing"),
+    ]
+
+
 def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame,
-                  d5: pd.DataFrame, d6: dict, d7: pd.DataFrame, d8: dict, cfg: dict) -> str:
+                  d5: pd.DataFrame, d6: dict, d7: pd.DataFrame, d8: dict, cfg: dict,
+                  extra_rows: list[tuple[str, ...]] = ()) -> str:
     """
     Write SUMMARY.md: the key number of each check, its rule, and the
     decision the rule suggests. The suggestion is mechanical; nothing is
     applied. Rows whose rule is 'descriptive' report the data only.
+    extra_rows (e.g. reward_summary_rows) are appended after D8.
 
     Returns
     -------
@@ -514,6 +1146,7 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
          f"(patients {d8['n_patients']:,}); aux in state: {d8['aux_in_state'] or 'none'}",
          "aux columns present, not in state",
          f"Check passed: {'yes' if d8['passed'] else 'no'}"),
+        *extra_rows,
     ]
 
     lines = [

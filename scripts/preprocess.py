@@ -26,28 +26,28 @@ def preprocess_data(df, config):
     Run every preprocessing phase in order.
 
     1. filtering.handle_missing_values (Phase 1).
-    2. filtering.exclude_type1_patients (D1, patient level).
-    3. filtering.add_raw_visit_index (before any encounter-level exclusion).
-    4. state_space.drop_non_state_columns (diabetesMed, num_medications).
-    5. action_space.drop_excluded_medications (Table 3.9).
-    6. filtering.apply_inclusion_exclusion_criteria (Phase 2; >=2 visits last).
-    7. feature_engineering.add_data_quality_flags (D5, D6), then
+    2. filtering.add_raw_visit_index (before any encounter-level exclusion).
+    3. state_space.drop_non_state_columns (diabetesMed, num_medications).
+    4. action_space.drop_excluded_medications (Table 3.9).
+    5. filtering.apply_inclusion_exclusion_criteria (Phase 2; D1 type-1-only
+       encounters first, optional D24, >=2 visits last).
+    6. feature_engineering.add_data_quality_flags (D5, D6), then
        validation.check_cohort_rules.
-    8. action_space.build_action_space (8 drug-level sub-actions, D10).
-    9. feature_engineering.add_temporal_features (Phase 3), then
+    7. action_space.build_action_space (8 drug-level sub-actions, D10).
+    8. feature_engineering.add_temporal_features (Phase 3), then
        mask_unreliable_history (D12), then validation.check_history_masking.
-    10. splitting.split_by_patient (Phase 4).
-    11. encoding.apply_grouping, onehot_encode_state, encode_actions (Phase 5).
-    12. scaling.fit_scaler on train, scale_features on every split (Phase 6).
-    13. validation.check_final_splits.
+    9. splitting.split_by_patient (Phase 4).
+    10. encoding.apply_grouping, onehot_encode_state, encode_actions (Phase 5).
+    11. scaling.fit_scaler on train, scale_features on every split (Phase 6).
+    12. validation.check_final_splits.
 
     Only the scaler is fit, on train only. Grouping and one-hot encoding use
     fixed category lists, so the same function is applied to every split.
     binary_columns and aux_columns are neither one-hot encoded nor scaled.
-    The cohort-flow table of steps 1-6 is printed. The Phase 3 cohort
-    (after step 9) is written to <processed_dir>/preprocessed_data.csv.
-    Step 10 also writes the split patient IDs to config['processed_dir'],
-    and step 12 the fitted scaler to config['scaler_path'].
+    The cohort-flow table of steps 1-5 is printed. The Phase 3 cohort
+    (after step 8) is written to <processed_dir>/preprocessed_data.csv.
+    Step 9 also writes the split patient IDs to config['processed_dir'],
+    and step 11 the fitted scaler to config['scaler_path'].
 
     Parameters
     ----------
@@ -69,16 +69,12 @@ def preprocess_data(df, config):
     # Phases 1-3 - cohort preparation
     flow = [_flow_row("Raw", None, df)]
     df_filtered = filtering.handle_missing_values(df, config)
-    df_filtered, t1_report = filtering.exclude_type1_patients(df_filtered, config)
-    flow.append(_flow_row(f"Type-1-only patients ({t1_report['type1_only_patients']})",
-                          flow[-1], df_filtered))
     df_filtered = filtering.add_raw_visit_index(df_filtered)
     df_filtered = state_space.drop_non_state_columns(df_filtered, config)
     df_filtered = action_space.drop_excluded_medications(df_filtered, config)
     df_filtered, ie_report = filtering.apply_inclusion_exclusion_criteria(df_filtered, config)
     flow.extend(ie_report)
 
-    print(f"Type-1 exclusion (D1): {t1_report}")
     flow_table = pd.DataFrame(flow).astype({'visits_removed': 'Int64'})
     print("Cohort flow:\n" + flow_table.to_string(index=False, na_rep="-"))
 

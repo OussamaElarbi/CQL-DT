@@ -15,12 +15,14 @@ exclude:
   admission_type_id: [4]
   admission_source_id: [11, 12, 13, 14]
   age_range: [20, 100]
-  type1_diabetes:                 # D1, patient level, applied before any other exclusion
+  type1_diabetes:                 # D1 (revised): ENCOUNTER level, after add_raw_visit_index
     type1_regex: '^250\.\d[13]$'  # 5th digit 1 or 3 = type I
     type2_regex: '^250\.\d[02]$'  # 5th digit 0 or 2 = type II
-    keep_mixed: true              # patients with both types are kept
-    # codes without a 5th digit (250, 250.x) are untyped and ignored
+    # excluded: encounter with a type-1 code and no type-2 code in the SAME encounter;
+    # untyped codes (250, 250.x) and same-encounter type-1 + type-2 are kept
   # no same-class exclusion: same-class concurrent visits are kept as recorded (D2 revoked)
+include:
+  primary_diagnosis_diabetes: false   # D24: true keeps only encounters with diag_1 = 250.xx (experiment)
 min_encounters_per_patient: 2
 
 grouping:                      # Phase 5 (src/preprocessing/encoding.py)

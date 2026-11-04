@@ -8,6 +8,7 @@ Config is loaded from configs/preprocess.yaml.
 import pandas as pd
 
 from src.action_space import PREV_ACTION_COLS
+from src.preprocessing.filtering import type1_only_encounters
 
 # diagnosis groups split out of Strack et al. (2014) for the rewards (D4)
 REWARD_DIAG_GROUPS = ["HeartFailure", "RenalFailure", "COPD", "Septicaemia"]
@@ -24,11 +25,14 @@ def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
     build_action_space, while the raw diagnosis codes and drug columns are
     still present.
 
-    - No patient is type-1-only (D1), recomputed from diag_1-diag_3 with
-      cfg['exclude']['type1_diabetes'] (only checked when keep_mixed is
-      true; otherwise no patient may have a type-1 code at all).
+    - No encounter is type-1-only (D1, encounter level), recomputed with
+      filtering.type1_only_encounters.
+    - If cfg['include']['primary_diagnosis_diabetes'] (D24), every diag_1
+      is a 250.xx code.
     - is_first_visit, missing_data_flag and regimen_change_flag are in
       {0, 1}, and both flags are 0 whenever is_first_visit is 1.
+    - missing_data_flag and regimen_change_flag are never both 1 (D5
+      revised).
 
     Parameters
     ----------
@@ -36,20 +40,21 @@ def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
         Encounter-level cohort with the raw diagnosis codes, the raw drug
         columns and the flag columns.
     cfg : dict
-        Parsed preprocess.yaml, with 'exclude' and 'grouping' keys.
+        Parsed preprocess.yaml, with 'exclude', 'include' and 'grouping'
+        keys.
 
     Raises
     ------
     ValueError
         If any check fails.
     """
-    tcfg = cfg['exclude']['type1_diabetes']
-    codes = df[cfg['grouping']['diag_columns']].astype(str)
-    t1 = codes.apply(lambda s: s.str.match(tcfg['type1_regex'])).any(axis=1).groupby(df['patient_nbr']).any()
-    t2 = codes.apply(lambda s: s.str.match(tcfg['type2_regex'])).any(axis=1).groupby(df['patient_nbr']).any()
-    bad = t1 & ~t2 if tcfg['keep_mixed'] else t1
+    bad = type1_only_encounters(df, cfg)
     if bad.any():
-        raise ValueError(f"{int(bad.sum())} type-1 patients remain after exclude_type1_patients.")
+        raise ValueError(f"{int(bad.sum())} type-1-only encounters remain (D1).")
+    if cfg['include']['primary_diagnosis_diabetes']:
+        not_dm = ~df['diag_1'].astype(str).str.match(r'^250(\.|$)')
+        if not_dm.any():
+            raise ValueError(f"{int(not_dm.sum())} encounters have a diag_1 that is not 250.xx (D24).")
 
     for col in FLAG_COLUMNS:
         invalid = set(df[col].unique()) - {0, 1}
@@ -59,6 +64,9 @@ def check_cohort_rules(df: pd.DataFrame, cfg: dict) -> None:
     flagged_first = int((first & ((df['missing_data_flag'] == 1) | (df['regimen_change_flag'] == 1))).sum())
     if flagged_first:
         raise ValueError(f"{flagged_first} first visits have a data-quality flag set.")
+    both = int(((df['missing_data_flag'] == 1) & (df['regimen_change_flag'] == 1)).sum())
+    if both:
+        raise ValueError(f"{both} visits have both missing_data_flag and regimen_change_flag set (D5 revised).")
 
     print(f"Cohort checks passed: {len(df)} encounters, {df['patient_nbr'].nunique()} patients.")
 

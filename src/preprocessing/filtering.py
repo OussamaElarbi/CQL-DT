@@ -45,60 +45,43 @@ def handle_missing_values(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     return df.drop(columns=cfg['drop_columns'])
 
 
-def exclude_type1_patients(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, dict]:
+def type1_only_encounters(df: pd.DataFrame, cfg: dict) -> pd.Series:
     """
-    Exclude patients with type-1 diabetes only, PATIENT-level (decision D1).
+    Flag type-1-only encounters, ENCOUNTER level (decision D1, revised).
 
     The 5th digit of an ICD-9 250.xx code gives the diabetes type: 1 or 3
-    = type I, 0 or 2 = type II. Over all of a patient's encounters and
-    diag_1-diag_3:
-    - has_t1: any code matches cfg['exclude']['type1_diabetes']['type1_regex'];
-    - has_t2: any code matches ['type2_regex'].
-    Every encounter of a patient with has_t1 and not has_t2 is dropped.
-    Patients with both types (mixed coding, possible "double diabetes") are
-    kept when keep_mixed is true; otherwise every has_t1 patient is dropped.
-    Codes without a 5th digit (250, 250.x) are untyped and match neither
-    pattern.
+    = type I, 0 or 2 = type II. An encounter is type-1-only when any of its
+    cfg['grouping']['diag_columns'] matches
+    cfg['exclude']['type1_diabetes']['type1_regex'] and none matches
+    ['type2_regex'], on the same row.
 
-    Runs before any other exclusion, so the patient's full encounter
-    history decides the type.
+    Kept (False): encounters with both types in the same encounter (mixed
+    coding, possible "double diabetes"), untyped codes without a 5th digit
+    (250, 250.x: the type is unknown, so not evidence of type 1), type-2
+    only, and encounters with no 250 code. The type is decided per
+    encounter, so a patient's other encounters are not affected: a removed
+    type-1-only encounter is an exclusion gap like any other
+    (feature_engineering.add_data_quality_flags sets missing_data_flag on
+    the next kept visit).
 
     Parameters
     ----------
     df : pd.DataFrame
-        Encounter-level dataframe, after `handle_missing_values` (diagnosis
-        codes are strings, 'Unknown' when missing).
+        Encounter-level dataframe with the raw diag_1-diag_3 codes.
     cfg : dict
         Parsed preprocess.yaml, with exclude.type1_diabetes and
         grouping.diag_columns keys.
 
     Returns
     -------
-    pd.DataFrame
-        Copy of df without the excluded patients.
-    dict
-        type1_only_patients, type1_only_visits, mixed_patients_kept and
-        mixed_visits_kept (the mixed counts are 0 when keep_mixed is false).
+    pd.Series
+        Boolean, aligned with df.index, True on type-1-only encounters.
     """
     tcfg = cfg['exclude']['type1_diabetes']
     codes = df[cfg['grouping']['diag_columns']].astype(str)
-    t1_visit = codes.apply(lambda s: s.str.match(tcfg['type1_regex'])).any(axis=1)
-    t2_visit = codes.apply(lambda s: s.str.match(tcfg['type2_regex'])).any(axis=1)
-    has_t1 = t1_visit.groupby(df['patient_nbr']).transform('any')
-    has_t2 = t2_visit.groupby(df['patient_nbr']).transform('any')
-
-    t1_only = has_t1 & ~has_t2
-    mixed = has_t1 & has_t2
-    drop = has_t1 if not tcfg['keep_mixed'] else t1_only
-    kept_mixed = mixed & ~drop
-
-    report = {
-        'type1_only_patients': int(df.loc[t1_only, 'patient_nbr'].nunique()),
-        'type1_only_visits': int(t1_only.sum()),
-        'mixed_patients_kept': int(df.loc[kept_mixed, 'patient_nbr'].nunique()),
-        'mixed_visits_kept': int(kept_mixed.sum()),
-    }
-    return df[~drop].copy(), report
+    t1 = codes.apply(lambda s: s.str.match(tcfg['type1_regex'])).any(axis=1)
+    t2 = codes.apply(lambda s: s.str.match(tcfg['type2_regex'])).any(axis=1)
+    return t1 & ~t2
 
 
 def add_raw_visit_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -113,7 +96,8 @@ def add_raw_visit_index(df: pd.DataFrame) -> pd.DataFrame:
     Parameters
     ----------
     df : pd.DataFrame
-        Encounter-level dataframe, right after `exclude_type1_patients`.
+        Encounter-level dataframe, right after `handle_missing_values`,
+        before any encounter-level exclusion.
 
     Returns
     -------
@@ -135,28 +119,33 @@ def apply_inclusion_exclusion_criteria(df: pd.DataFrame, cfg: dict) -> tuple[pd.
     disqualifying condition below, then re-checks the >=2-encounter
     longitudinal requirement on what remains, since some patients may
     drop below the threshold purely because their own excluded encounters
-    are gone. Step 5 is the last filter of the cohort (D8).
+    are gone. Step 7 is the last filter of the cohort (D8).
 
-    1. discharge_disposition_id in cfg['exclude']['discharge_disposition_id']
+    1. Type-1-only encounters (`type1_only_encounters`, D1 revised): a
+       type-1 code and no type-2 code in the same encounter.
+    2. discharge_disposition_id in cfg['exclude']['discharge_disposition_id']
        -> terminal / hospice / incomplete-stay discharges.
-    2. admission_type_id in cfg['exclude']['admission_type_id']
+    3. admission_type_id in cfg['exclude']['admission_type_id']
        -> e.g. newborn/neonatal admission type.
-    3. admission_source_id in cfg['exclude']['admission_source_id']
+    4. admission_source_id in cfg['exclude']['admission_source_id']
        -> neonatal/gestational referral sources.
-    4. age outside cfg['exclude']['age_range'] (inclusive lower bound, exclusive upper
+    5. age outside cfg['exclude']['age_range'] (inclusive lower bound, exclusive upper
        bound, matching the dataset's '[lo-hi)' bin convention) -> drops
        the paediatric bins below 20; the oldest-old '[90-100)' bin is kept.
-    5. Patients left with < cfg['min_encounters_per_patient'] encounters
-       after steps 1-4 are dropped entirely (can't form a state-transition
+    6. Only if cfg['include']['primary_diagnosis_diabetes'] (D24,
+       experiment): diag_1 not a 250.xx code.
+    7. Patients left with < cfg['min_encounters_per_patient'] encounters
+       after steps 1-6 are dropped entirely (can't form a state-transition
        pair off a single visit).
 
     Parameters
     ----------
     df : pd.DataFrame
-        Encounter-level dataframe, after `handle_missing_values`.
+        Encounter-level dataframe, after `add_raw_visit_index`.
     cfg : dict
-        Parsed preprocess.yaml, with 'exclude' (including exclude.age_range)
-        and 'min_encounters_per_patient' keys.
+        Parsed preprocess.yaml, with 'exclude' (including exclude.age_range
+        and exclude.type1_diabetes), 'include', 'grouping' and
+        'min_encounters_per_patient' keys.
 
     Returns
     -------
@@ -176,6 +165,7 @@ def apply_inclusion_exclusion_criteria(df: pd.DataFrame, cfg: dict) -> tuple[pd.
                        'patients_remaining': out['patient_nbr'].nunique()})
         return out
 
+    df = keep(df, ~type1_only_encounters(df, cfg), "Type-1-only encounters (D1)")
     df = keep(df, ~df['discharge_disposition_id'].isin(exclude['discharge_disposition_id']),
               f"Discharge {exclude['discharge_disposition_id']}")
     df = keep(df, ~df['admission_type_id'].isin(exclude['admission_type_id']),
@@ -186,6 +176,10 @@ def apply_inclusion_exclusion_criteria(df: pd.DataFrame, cfg: dict) -> tuple[pd.
     lo, hi = cfg['exclude']['age_range']
     included_age_bins = _age_bins_in_range(df['age'], lo, hi)
     df = keep(df, df['age'].isin(included_age_bins), f"Age outside [{lo}, {hi})")
+
+    if cfg['include']['primary_diagnosis_diabetes']:
+        df = keep(df, df['diag_1'].astype(str).str.match(r'^250(\.|$)'),
+                  "Primary diagnosis not diabetes (D24)")
 
     min_enc = cfg['min_encounters_per_patient']
     counts = df['patient_nbr'].value_counts()

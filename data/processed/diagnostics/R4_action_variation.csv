@@ -1,0 +1,13 @@
+item,visits,share
+no Up/Down in any drug,20423,0.6978643430719289
+change share: metformin,430,0.014693319665128993
+change share: insulin,7690,0.262771228429865
+change share: repaglinide,51,0.001742696053305997
+change share: glimepiride,165,0.005638134290107637
+change share: glyburide,394,0.013463181274560055
+change share: glipizide,424,0.014488296600034171
+change share: rosiglitazone,54,0.0018452075858534085
+change share: pioglitazone,100,0.0034170510849137197
+distinct joint actions,555,
+most common joint action: No|No|No|No|No|No|No|No,6139,0.20977276610285323
+top 5 joint actions,16524,0.564633521271143

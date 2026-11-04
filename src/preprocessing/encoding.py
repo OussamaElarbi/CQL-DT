@@ -174,6 +174,11 @@ def _group_icd9(code) -> str:
     return "Other"
 
 
+def group_icd9(code) -> str:
+    """Public entry point to _group_icd9, used by src.rewards (D4 groups)."""
+    return _group_icd9(code)
+
+
 def get_category_lists(cfg: dict) -> dict[str, list[str]]:
     """
     Fixed one-hot category list for every column in cfg['onehot_columns'].

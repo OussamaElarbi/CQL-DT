@@ -50,7 +50,10 @@ def add_data_quality_flags(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     - regimen_change_flag: 1 if any cfg['kept_medications'] drug switches
       between "No" and not-"No" from t-1 to t while change[t] == "No", i.e.
       the regimen changed outside the recorded stay (GP, clinic or the
-      patient).
+      patient), and missing_data_flag[t] == 0. Across a missing admission
+      the switch may have happened during that admission, so only
+      missing_data_flag is set (D5 revised). The two flags are therefore
+      never both 1.
 
     Both flags are 0 at the first visit. All three columns are int8.
     is_first_visit is an aux column (D6), not a state feature.
@@ -90,7 +93,8 @@ def add_data_quality_flags(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
         active = out[meds].ne("No").astype("int8")
         switched = active.ne(active.groupby(out['patient_nbr']).shift(1)).any(axis=1)
-        regimen = switched & out['change'].eq("No") & ~first   # NaN != x is True: mask first
+        # NaN != x is True: mask first; D5 (revised): adjacent visits only
+        regimen = switched & out['change'].eq("No") & ~first & ~missing
 
         return {'is_first_visit': first.astype("int8"),
                 'missing_data_flag': missing.astype("int8"),

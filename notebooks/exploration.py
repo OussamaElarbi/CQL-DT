@@ -346,21 +346,16 @@ def reward_rule_inputs(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
                           "share": mask.sum() / n} for name, used_by, mask in rows])
 
 
-def diabetes_type_coding(df: pd.DataFrame, cfg: dict, history: pd.DataFrame | None = None) -> dict:
+def diabetes_type_coding(df: pd.DataFrame, cfg: dict) -> dict:
     """
-    How the diabetes type is coded in diag_1-diag_3 (D1).
+    How the diabetes type is coded in diag_1-diag_3, ENCOUNTER level (D1).
 
-    A visit has a 250.xx code when any diagnosis groups to 'Diabetes'
-    (`diag_groups`). A code is typed when it matches
-    cfg['exclude']['type1_diabetes']['type1_regex'] or ['type2_regex'] (5th
-    digit); 250 and 250.x are untyped. The patient counts come from
-    `filtering.exclude_type1_patients`, over df's encounters only.
-
-    The pipeline classifies a patient on the full raw history, before any
-    other exclusion. Pass that history (e.g. the raw data) to also count
-    df's patients and visits that are mixed on it: the patients
-    exclude_type1_patients keeps with keep_mixed true but drops with
-    keep_mixed false.
+    A code is typed when it matches
+    cfg['exclude']['type1_diabetes']['type1_regex'] (type 1) or
+    ['type2_regex'] (type 2), from the 5th digit; a 250.xx code (grouped
+    'Diabetes' by `diag_groups`) without a 5th digit (250, 250.x) is
+    untyped. Type-1-only encounters come from
+    `filtering.type1_only_encounters`, the D1 exclusion.
 
     Parameters
     ----------
@@ -369,37 +364,28 @@ def diabetes_type_coding(df: pd.DataFrame, cfg: dict, history: pd.DataFrame | No
     cfg : dict
         Parsed preprocess.yaml, with exclude.type1_diabetes and
         grouping.diag_columns keys.
-    history : pd.DataFrame, optional
-        Encounter-level dataframe holding every encounter of df's patients.
 
     Returns
     -------
     dict
-        visits_any_250, visits_typed, visits_untyped_only,
-        type1_only_patients, type1_only_visits, mixed_patients_kept and
-        mixed_visits_kept; with history, also mixed_patients_by_history
-        and mixed_visits_by_history.
+        visits_any_250; type1_only_visits (removed by D1);
+        both_types_visits (type 1 and type 2 in the same encounter, kept);
+        untyped_250_visits (any untyped 250 code, kept unless type-1-only);
+        patients_losing_any (patients with >= 1 type-1-only encounter);
+        patients_losing_all (patients whose encounters are all type-1-only).
     """
     tcfg = cfg['exclude']['type1_diabetes']
     codes = df[cfg['grouping']['diag_columns']].astype(str)
-    typed = codes.apply(lambda s: s.str.match(tcfg['type1_regex']) | s.str.match(tcfg['type2_regex']))
-    any_250 = diag_groups(df, cfg).eq("Diabetes").any(axis=1)
-    any_typed = typed.any(axis=1)
-    _, report = filtering.exclude_type1_patients(df, cfg)
-    result = {
-        "visits_any_250": int(any_250.sum()),
-        "visits_typed": int((any_250 & any_typed).sum()),
-        "visits_untyped_only": int((any_250 & ~any_typed).sum()),
-        **report,
+    t1 = codes.apply(lambda s: s.str.match(tcfg['type1_regex']))
+    t2 = codes.apply(lambda s: s.str.match(tcfg['type2_regex']))
+    is_250 = diag_groups(df, cfg).eq("Diabetes")
+    t1_only = filtering.type1_only_encounters(df, cfg)
+    lost = t1_only.groupby(df['patient_nbr'])
+    return {
+        "visits_any_250": int(is_250.any(axis=1).sum()),
+        "type1_only_visits": int(t1_only.sum()),
+        "both_types_visits": int((t1.any(axis=1) & t2.any(axis=1)).sum()),
+        "untyped_250_visits": int((is_250.to_numpy() & ~t1.to_numpy() & ~t2.to_numpy()).any(axis=1).sum()),
+        "patients_losing_any": int(lost.any().sum()),
+        "patients_losing_all": int(lost.all().sum()),
     }
-    if history is not None:
-        def kept_patients(keep_mixed):
-            # same config with only keep_mixed changed
-            exclude = {**cfg['exclude'], 'type1_diabetes': {**tcfg, 'keep_mixed': keep_mixed}}
-            kept, _ = filtering.exclude_type1_patients(history, {**cfg, 'exclude': exclude})
-            return set(kept['patient_nbr'])
-        mixed = kept_patients(True) - kept_patients(False)
-        in_mixed = df['patient_nbr'].isin(mixed)
-        result["mixed_patients_by_history"] = int(df.loc[in_mixed, 'patient_nbr'].nunique())
-        result["mixed_visits_by_history"] = int(in_mixed.sum())
-    return result
