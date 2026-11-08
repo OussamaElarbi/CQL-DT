@@ -1,5 +1,6 @@
-"""Tests for src/rewards (Spec S5): one hand-made cohort per rule, check_rewards failures, Tier-2 scaling."""
+"""Tests for src/rewards (Spec S5, rules S5c): one hand-made cohort per rule, check_rewards failures, Tier-2 scaling."""
 
+import copy
 from pathlib import Path
 
 import pandas as pd
@@ -7,13 +8,15 @@ import pytest
 import yaml
 
 from src.action_space import ACTION_COLS
-from src.rewards import build_rewards, check_rewards
+from src.rewards import build_rewards, check_rewards, summarise_rewards
 from src.rewards import tier1
 from src.rewards.build import rule_config
 from src.rewards.tier2 import compute_tier2
 
 ROOT = Path(__file__).resolve().parent.parent
 DRUGS = [col.removeprefix("action_") for col in ACTION_COLS]
+R17_DRUGS = ["insulin", "glimepiride", "glyburide", "glipizide", "repaglinide"]
+BOTH_OPTIONS = pytest.mark.parametrize("comp", [False, True], ids=["option2", "option1"])
 
 
 @pytest.fixture(scope="module")
@@ -31,11 +34,18 @@ def cfg(reward_cfg, preprocess_cfg):
     return rule_config(reward_cfg, preprocess_cfg)
 
 
+def with_tier1(cfg, **overrides):
+    """Deep copy of cfg with cfg['tier1'] keys overridden."""
+    out = copy.deepcopy(cfg)
+    out['tier1'].update(overrides)
+    return out
+
+
 def make_cohort(*rows):
     """
-    One linked visit per row: no drug at t-1 or t, labs not measured, no
-    change, no HF/RCS diagnosis, readmitted 'NO'. Each row dict overrides
-    these defaults.
+    One visit per row: not a first visit, no drug at t-1 or t, labs not
+    measured, no change, no HF/RCS diagnosis, no flag, readmitted 'NO'.
+    Each row dict overrides these defaults.
     """
     base = {'diag_1': "401", 'diag_2': "250.02", 'diag_3': "V58", 'A1Cresult': "None",
             'max_glu_serum': "None", 'change': "No", 'readmitted': "NO", 'is_first_visit': 0,
@@ -45,233 +55,351 @@ def make_cohort(*rows):
                          for i, row in enumerate(rows)])
 
 
-def scores(fn, cfg, *rows):
-    """Run one rule function on a hand-made cohort; returns {column: [scores]}."""
-    return {col: values.tolist() for col, values in fn(make_cohort(*rows), cfg).items()}
+def raw(cfg, comp, rule, *rows):
+    """Raw scores (after penalty precedence, before weighting) of one rule; {column: [scores]}."""
+    out = tier1.raw_scores(make_cohort(*rows), with_tier1(cfg, compliance_reward=comp))
+    return {col: out[col].tolist() for col in out if col.startswith(f"{rule}__")}
 
 
-# --- Tier-1 rules -------------------------------------------------------------
+# --- Tier-1 rules (raw scores; c = the compliance +1, 0 under Option 2) --------
 
-def test_r07_high_a1c_or_glucose_fires_unmeasured_does_not(cfg):
-    out = scores(tier1.r07, cfg,
-                 {'action_insulin': "Up", 'A1Cresult': ">8"},
-                 {'action_insulin': "Up", 'max_glu_serum': ">300"},
-                 {'action_insulin': "Up"},                                  # both None (D18)
-                 {'action_insulin': "Steady", 'A1Cresult': ">8"})
-    assert out == {'R07__insulin': [1, 1, 0, 0]}
-
-
-def test_r11_metformin_up_with_renal_copd_or_sepsis(cfg):
-    out = scores(tier1.r11, cfg,
-                 {'action_metformin': "Steady", 'diag_1': "584"},
-                 {'action_metformin': "Up", 'diag_1': "584"},              # RenalFailure
-                 {'action_metformin': "Up", 'diag_2': "491"},              # COPD
-                 {'action_metformin': "Up", 'diag_3': "38"},               # Septicaemia
-                 {'action_metformin': "Up"})
-    assert out == {'R11__metformin': [0, -1, -1, -1, 0]}
+@BOTH_OPTIONS
+def test_r07_prescriptive_on_high(cfg, comp):
+    out = raw(cfg, comp, "R07",
+              {'A1Cresult': ">8", 'action_insulin': "Up"},
+              {'A1Cresult': ">7", 'action_insulin': "Steady"},
+              {'max_glu_serum': ">300", 'action_insulin': "No"},
+              {'action_insulin': "Up"},                                     # both labs None (D18)
+              {'A1Cresult': ">8", 'max_glu_serum': "Norm", 'action_insulin': "Up"})   # CONFLICT
+    assert out == {'R07__insulin': [1, 1, -1, 0, 0]}                        # same under both options
 
 
-def test_r12_tzd_start_only_on_linked_visits(cfg):
-    start = {'prev_action_rosiglitazone': "No", 'action_rosiglitazone': "Steady", 'change': "Ch"}
-    out = scores(tier1.r12, cfg,
-                 start,
-                 {**start, 'missing_data_flag': 1},
-                 {**start, 'is_first_visit': 1, 'prev_action_rosiglitazone': "NoPriorHistory"},
-                 {**start, 'change': "No"})
-    assert out == {'R12__rosiglitazone': [-1, 0, 0, 0], 'R12__pioglitazone': [0, 0, 0, 0]}
+@BOTH_OPTIONS
+def test_r17_up_violates_down_and_steady_score_zero(cfg, comp):
+    c = int(comp)
+    out = raw(cfg, comp, "R17",
+              {'A1Cresult': "Norm", 'action_insulin': "Up"},                # V, others 0 (precedence)
+              {'A1Cresult': "Norm", 'action_glipizide': "Down"},            # Down 0 (D32), others No
+              {'A1Cresult': "Norm", 'action_insulin': "Steady"},
+              {'A1Cresult': "Norm"},                                        # all No
+              {'max_glu_serum': "Norm", 'action_glyburide': "Up"},          # A1C None, glucose Norm
+              {'A1Cresult': "Norm", 'max_glu_serum': ">200"})               # CONFLICT
+    assert out['R17__insulin'] == [-1, c, 0, c, 0, 0]
+    assert out['R17__glipizide'] == [0, 0, c, c, 0, 0]
+    assert out['R17__glyburide'] == [0, c, c, c, -1, 0]
+    for d in ["glimepiride", "repaglinide"]:
+        assert out[f"R17__{d}"] == [0, c, c, c, 0, 0]
 
 
-def test_r13_both_branches_and_positive_needs_linked(cfg):
-    stop = {'diag_1': "428", 'prev_action_metformin': "Steady", 'action_metformin': "No",
-            'change': "Ch"}
-    out = scores(tier1.r13, cfg,
-                 {'diag_1': "428", 'action_metformin': "Steady"},
-                 {'diag_2': "428.31", 'action_metformin': "Up"},
-                 {'diag_1': "428", 'action_metformin': "Down"},            # neither branch
-                 stop,
-                 {**stop, 'regimen_change_flag': 1},                        # +1 blocked: not linked
-                 {**stop, 'diag_1': "401"},                                 # no HF
-                 {'action_metformin': "Steady"})
-    assert out == {'R13__metformin': [-1, -1, 0, 1, 0, 0, 0]}
+@BOTH_OPTIONS
+def test_r11_metformin_with_rcs(cfg, comp):
+    out = raw(cfg, comp, "R11",
+              {'diag_1': "584", 'action_metformin': "Steady"},             # RenalFailure
+              {'diag_2': "491"},                                           # COPD, metformin No
+              {'diag_3': "38", 'action_metformin': "Down"},                # Septicaemia
+              {'action_metformin': "Up"})                                  # no RCS code
+    assert out == {'R11__metformin': [-1, int(comp), -1, 0]}
 
 
-def test_r14_per_tzd(cfg):
-    out = scores(tier1.r14, cfg,
-                 {'diag_1': "428", 'action_rosiglitazone': "Steady"},
-                 {'diag_1': "428", 'prev_action_pioglitazone': "Up", 'action_pioglitazone': "No",
-                  'change': "Ch"})
-    assert out == {'R14__rosiglitazone': [-1, 0], 'R14__pioglitazone': [0, 1]}
+@BOTH_OPTIONS
+def test_r12_tzd_at_first_visit_with_precedence(cfg, comp):
+    c = int(comp)
+    out = raw(cfg, comp, "R12",
+              {'is_first_visit': 1, 'action_rosiglitazone': "Steady"},      # pio No: 0 (precedence)
+              {'is_first_visit': 1},
+              {'action_rosiglitazone': "Up"})                               # not a first visit
+    assert out == {'R12__rosiglitazone': [-1, c, 0], 'R12__pioglitazone': [0, c, 0]}
 
 
-def test_r15p_tzd_up_needs_insulin_at_t_minus_1(cfg):
-    up = {'action_pioglitazone': "Up"}
-    out = scores(tier1.r15p, cfg,
-                 {**up, 'prev_action_insulin': "No"},
-                 {**up, 'prev_action_insulin': "Steady"},
-                 {**up, 'prev_action_insulin': "Steady", 'missing_data_flag': 1})
-    assert out == {'R15p__rosiglitazone': [0, 0, 0], 'R15p__pioglitazone': [0, -1, 0]}
+@BOTH_OPTIONS
+def test_r13_metformin_in_heart_failure(cfg, comp):
+    out = raw(cfg, comp, "R13",
+              {'diag_1': "428", 'action_metformin': "Down"},
+              {'diag_2': "428.31"},
+              {'action_metformin': "Steady"})                               # no HF
+    assert out == {'R13__metformin': [-1, int(comp), 0]}
 
 
-def test_r17_high_glucose_cancels_penalty(cfg):
-    up = {'action_glipizide': "Up", 'A1Cresult': "Norm"}
-    out = scores(tier1.r17, cfg,
-                 up,
-                 {**up, 'max_glu_serum': ">200"},
-                 {**up, 'A1Cresult': "None"},                               # unmeasured is not normal (D18)
-                 {'action_insulin': "Up", 'A1Cresult': "Norm", 'max_glu_serum': "Norm"})
-    assert out['R17__glipizide'] == [-1, 0, 0, 0]
-    assert out['R17__insulin'] == [0, 0, 0, -1]
+@BOTH_OPTIONS
+def test_r14_tzd_in_heart_failure_with_precedence(cfg, comp):
+    c = int(comp)
+    out = raw(cfg, comp, "R14",
+              {'diag_1': "428", 'action_pioglitazone': "Up"},
+              {'diag_3': "428"},
+              {'action_rosiglitazone': "Steady"})
+    assert out == {'R14__rosiglitazone': [0, c, 0], 'R14__pioglitazone': [-1, c, 0]}
 
 
-def test_compute_tier1_is_additive_by_drug(cfg):
-    df = make_cohort({'diag_1': "428", 'action_metformin': "Up", 'action_rosiglitazone': "Up",
-                      'prev_action_insulin': "Steady", 'action_insulin': "Up", 'A1Cresult': ">8"})
-    out = tier1.compute_tier1(df, cfg).iloc[0]
-    # R13 -1 (metformin), R14 -1 and R15p -1 (rosiglitazone), R07 +1 (insulin)
-    assert out['tier1'] == out[[f"tier1__{d}" for d in DRUGS]].sum() == -2
-    assert out['tier1__rosiglitazone'] == -2                                # R14 + R15p
-    assert out['tier1__insulin'] == 1                                       # R07
+@BOTH_OPTIONS
+def test_r15_mixed_insulin_with_tzd(cfg, comp):
+    out = raw(cfg, comp, "R15",
+              {'action_rosiglitazone': "Steady", 'action_insulin': "Up"},
+              {'action_rosiglitazone': "Steady", 'action_insulin': "Down"},  # F, both options (D33)
+              {'action_pioglitazone': "Up"},                                 # insulin No: C
+              {'action_rosiglitazone': "Steady", 'action_insulin': "Steady"},
+              {'action_insulin': "Down"})                                    # no TZD
+    assert out == {'R15__insulin': [-1, 1, int(comp), 0, 0]}
 
 
-def test_compute_tier1_rejects_bad_config(cfg):
+@BOTH_OPTIONS
+def test_r07_and_r15_add_on_insulin(cfg, comp):
+    df = make_cohort({'A1Cresult': ">8", 'action_rosiglitazone': "Steady", 'action_insulin': "Down"})
+    out = tier1.compute_tier1(df, with_tier1(cfg, compliance_reward=comp)).iloc[0]
+    assert (out['R07'], out['R15'], out['tier1__insulin']) == (1, 1, 2)    # D31
+
+
+# --- weighting, additivity, config --------------------------------------------
+
+@pytest.mark.parametrize("weighting, r17, r12", [("per_rule", -0.2, -0.5), ("none", -1, -1)])
+def test_weighting(cfg, weighting, r17, r12):
+    df = make_cohort({'A1Cresult': "Norm", 'action_insulin': "Up"},
+                     {'is_first_visit': 1, 'action_rosiglitazone': "Steady"})
+    out = tier1.compute_tier1(df, with_tier1(cfg, weighting=weighting))
+    assert out.loc[0, 'R17__insulin'] == pytest.approx(r17)
+    assert out.loc[1, 'R12__rosiglitazone'] == pytest.approx(r12)
+
+
+@BOTH_OPTIONS
+def test_compute_tier1_is_additive_by_drug_and_rule(cfg, comp):
+    # HF, first visit, A1C Norm: R13 -1 (metformin), R12 and R14 -1/2 (rosiglitazone),
+    # R17 -1/5 and R15 -1 (insulin Up with a TZD given)
+    df = make_cohort({'diag_1': "428", 'is_first_visit': 1, 'A1Cresult': "Norm",
+                      'action_metformin': "Steady", 'action_rosiglitazone': "Up", 'action_insulin': "Up"})
+    out = tier1.compute_tier1(df, with_tier1(cfg, compliance_reward=comp))
+    assert (out.dtypes == "float32").all()
+    row = out.iloc[0].astype("float64")
+    assert row['tier1'] == pytest.approx(row[[f"tier1__{d}" for d in DRUGS]].sum())
+    assert row['tier1'] == pytest.approx(row[list(cfg['tier1']['rules'])].sum())
+    assert row['tier1'] == pytest.approx(-3.2)
+    assert row['tier1__insulin'] == pytest.approx(-1.2)
+    assert row['tier1__rosiglitazone'] == pytest.approx(-1.0)
+    assert row['tier1__pioglitazone'] == 0                                  # precedence in Option 1
+
+
+def test_disabled_rule_scores_zero(cfg):
+    df = make_cohort({'action_insulin': "Up", 'A1Cresult': ">8"})
+    out = tier1.compute_tier1(df, with_tier1(cfg, enabled=["R11"]))
+    assert out.loc[0, 'R07__insulin'] == 0 and out.loc[0, 'tier1'] == 0
+    assert "R07" in out.columns
+
+
+@pytest.mark.parametrize("overrides, match", [
+    ({'weighting': "sqrt"}, "tier1.weighting"),
+    ({'compliance_reward': "yes"}, "compliance_reward must be a bool"),
+    ({'enabled': ["R99"]}, "not in tier1.rules"),
+    ({'rules_patch': {'R15': ["insulin", "glipizide"]}}, "R15 must be exactly"),
+    ({'rules_patch': {'R12': ["rosiglitazone", "metformin"]}}, "R12: drugs not thiazolidinediones"),
+    ({'rules_patch': {'R14': ["glipizide"]}}, "R14: drugs not thiazolidinediones"),
+    ({'rules_patch': {'R07': ["acarbose"]}}, "not in kept_medications"),
+])
+def test_compute_tier1_rejects_bad_config(cfg, overrides, match):
+    patch = overrides.pop('rules_patch', {})
+    bad = with_tier1(cfg, **overrides)
+    bad['tier1']['rules'].update(patch)
+    with pytest.raises(ValueError, match=match):
+        tier1.compute_tier1(make_cohort({}), bad)
+
+
+def test_compute_tier1_missing_column_and_unmeasured_lab(cfg):
     df = make_cohort({})
-    with pytest.raises(ValueError, match="not in tier1.rules"):
-        tier1.compute_tier1(df, {**cfg, 'tier1': {**cfg['tier1'], 'enabled': ["R99"]}})
-    with pytest.raises(ValueError, match="not in kept_medications"):
-        tier1.compute_tier1(df, {**cfg, 'tier1': {**cfg['tier1'],
-                                                  'rules': {**cfg['tier1']['rules'], 'R07': ["acarbose"]}}})
     with pytest.raises(KeyError, match="max_glu_serum"):
         tier1.compute_tier1(df.drop(columns="max_glu_serum"), cfg)
     with pytest.raises(ValueError, match="D18"):
         tier1._lab(df, 'A1Cresult', ["None"])
 
 
-def test_disabled_rule_scores_zero(cfg):
-    df = make_cohort({'action_insulin': "Up", 'A1Cresult': ">8"})
-    out = tier1.compute_tier1(df, {**cfg, 'tier1': {**cfg['tier1'], 'enabled': ["R11"]}})
-    assert out.loc[0, 'R07__insulin'] == 0 and out.loc[0, 'tier1'] == 0
+def test_rule_signs(cfg):
+    for comp, proscriptive in [(False, {-1, 0}), (True, {-1, 0, 1})]:
+        c = with_tier1(cfg, compliance_reward=comp)
+        assert tier1.RULE_SIGNS("R07", c) == tier1.RULE_SIGNS("R15", c) == {-1, 0, 1}
+        assert all(tier1.RULE_SIGNS(r, c) == proscriptive for r in ["R11", "R12", "R13", "R14", "R17"])
 
 
-# --- rule_state_conditions (Spec E3 Part 1) -------------------------------------
+# --- lab states and rule_state_conditions -------------------------------------
 
-@pytest.mark.parametrize("branch, rows, expected", [
-    ("R07+", [{'A1Cresult': ">8"}, {'max_glu_serum': ">200"}, {'A1Cresult': ">7"}, {}],
-     [True, True, False, False]),                                           # 'None' never high (D18)
-    ("R11-", [{'diag_1': "584"}, {'diag_3': "491"}, {'diag_2': "38"}, {}],
-     [True, True, True, False]),
-    ("R12-", [{}, {'prev_action_rosiglitazone': "Steady"},
-              {'prev_action_rosiglitazone': "Steady", 'prev_action_pioglitazone': "Up"},
-              {'regimen_change_flag': 1}],
-     [True, True, False, False]),                                           # one TZD 'No' is enough
-    ("R13-", [{'diag_1': "428"}, {'diag_2': "428.31"}, {}], [True, True, False]),
-    ("R13+", [{'diag_1': "428", 'prev_action_metformin': "Down"},
-              {'diag_1': "428", 'prev_action_metformin': "Down", 'is_first_visit': 1},
-              {'diag_1': "428"}, {'prev_action_metformin': "Steady"}],
-     [True, False, False, False]),
-    ("R14-", [{'diag_3': "428"}, {'diag_1': "401"}], [True, False]),
-    ("R14+", [{'diag_1': "428", 'prev_action_pioglitazone': "Up"},
-              {'diag_1': "428", 'prev_action_rosiglitazone': "Steady", 'missing_data_flag': 1},
-              {'diag_1': "428", 'prev_action_metformin': "Steady"}],
-     [True, False, False]),                                                 # metformin is not a TZD
-    ("R15p-", [{'prev_action_insulin': "Steady"},
-               {'prev_action_insulin': "Up", 'regimen_change_flag': 1}, {}],
-     [True, False, False]),
-    ("R17-", [{'A1Cresult': "Norm"}, {'A1Cresult': "Norm", 'max_glu_serum': ">300"},
-              {'A1Cresult': "Norm", 'max_glu_serum': "Norm"}, {}],
-     [True, False, True, False]),                                           # unmeasured A1C is not normal
+@pytest.mark.parametrize("labs, high, controlled, conflict", [
+    ({'A1Cresult': ">8"}, True, False, False),
+    ({'A1Cresult': ">7"}, True, False, False),                              # D29 default
+    ({'max_glu_serum': ">200"}, True, False, False),
+    ({'A1Cresult': "Norm"}, False, True, False),
+    ({'max_glu_serum': "Norm"}, False, True, False),                        # A1C None, glucose Norm
+    ({'A1Cresult': ">7", 'max_glu_serum': "Norm"}, False, False, True),
+    ({'A1Cresult': "Norm", 'max_glu_serum': ">300"}, False, False, True),
+    ({'A1Cresult': ">8", 'max_glu_serum': ">300"}, True, False, False),    # agree
+    ({}, False, False, False),                                              # unmeasured (D18)
 ])
-def test_rule_state_conditions(cfg, branch, rows, expected):
-    out = tier1.rule_state_conditions(make_cohort(*rows), cfg)
-    assert list(out.columns) == ["R07+", "R11-", "R12-", "R13-", "R13+", "R14-", "R14+",
-                                 "R15p-", "R17-"]
-    assert out[branch].tolist() == expected
+def test_lab_states(cfg, labs, high, controlled, conflict):
+    h, c, x = tier1._lab_states(make_cohort(labs), cfg)
+    assert (h[0], c[0], x[0]) == (high, controlled, conflict)
 
 
-def test_rule_state_conditions_contain_every_firing(cfg):
-    """A branch that fires is always eligible: the conditions drop only action terms."""
-    df = make_cohort({'diag_1': "428", 'action_metformin': "Up", 'action_rosiglitazone': "Up",
-                      'prev_action_insulin': "Steady", 'action_insulin': "Up", 'A1Cresult': ">8"},
-                     {'diag_1': "428", 'prev_action_pioglitazone': "Up",
-                      'action_pioglitazone': "No", 'change': "Ch"},
-                     {'action_glipizide': "Up", 'A1Cresult': "Norm"})
-    scores_ = tier1.compute_tier1(df, cfg)
-    eligible = tier1.rule_state_conditions(df, cfg)
-    for branch in eligible.columns:
-        rule, sign = branch[:-1], (1 if branch[-1] == "+" else -1)
-        fired = scores_.filter(regex=f"^{rule}__").eq(sign).any(axis=1)
-        assert not (fired & ~eligible[branch]).any(), branch
+def test_rule_state_conditions_columns(cfg):
+    out = tier1.rule_state_conditions(make_cohort(
+        {'A1Cresult': ">8"}, {'A1Cresult': "Norm"}, {'diag_1': "584"}, {'is_first_visit': 1},
+        {'diag_2': "428"}, {'action_pioglitazone': "Down"}, {}), cfg)
+    assert list(out.columns) == ["R07", "R17", "R11", "R12", "R13", "R14", "R15"]
+    assert out.to_numpy().astype(int).tolist() == [
+        [1, 0, 0, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0],
+        [0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 1, 1, 0],
+        [0, 0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 0, 0],
+    ]
+
+
+@BOTH_OPTIONS
+def test_rule_state_conditions_contain_every_firing(cfg, comp):
+    """A rule is non-zero only on its eligible visits, for any action."""
+    c = with_tier1(cfg, compliance_reward=comp)
+    df = make_cohort({'diag_1': "428", 'is_first_visit': 1, 'A1Cresult': "Norm",
+                      'action_metformin': "Steady", 'action_rosiglitazone': "Up", 'action_insulin': "Up"},
+                     {'A1Cresult': ">8", 'action_pioglitazone': "Steady", 'action_insulin': "Down"},
+                     {'diag_1': "585", 'max_glu_serum': "Norm"},
+                     {'A1Cresult': ">8", 'max_glu_serum': "Norm", 'action_insulin': "Up"},
+                     {})
+    scores = tier1.compute_tier1(df, c)
+    eligible = tier1.rule_state_conditions(df, c)
+    for rule in eligible.columns:
+        fired = scores.filter(regex=f"^{rule}__").ne(0).any(axis=1)
+        assert fired.any() or rule not in ("R07", "R12", "R13", "R14", "R15", "R17"), rule
+        assert not (fired & ~eligible[rule]).any(), rule
+
+
+def test_lab_source(cfg):
+    out = tier1.lab_source(make_cohort(
+        {'A1Cresult': ">8"}, {'max_glu_serum': ">300"}, {'A1Cresult': ">7", 'max_glu_serum': ">200"},
+        {'A1Cresult': "Norm"}, {'max_glu_serum': "Norm"}, {'A1Cresult': "Norm", 'max_glu_serum': "Norm"},
+        {'A1Cresult': ">8", 'max_glu_serum': "Norm"}, {}), cfg)
+    assert out['R07'].tolist() == ["A1C only", "glucose only", "both agree", "", "", "", "CONFLICT", ""]
+    assert out['R17'].tolist() == ["", "", "", "A1C only", "glucose only", "both agree", "CONFLICT", ""]
 
 
 # --- check_rewards ------------------------------------------------------------
 
+ROWS = [
+    {'readmitted': "NO"},                                                     # 0: nothing eligible
+    {'readmitted': ">30", 'A1Cresult': "Norm", 'action_insulin': "Down"},     # 1: CONTROLLED, no Up
+    {'readmitted': "<30", 'A1Cresult': "Norm", 'action_insulin': "Up"},       # 2: CONTROLLED, insulin Up
+    {'readmitted': ">30", 'is_first_visit': 1},                              # 3: first visit
+    {'readmitted': "NO", 'action_rosiglitazone': "Steady",
+     'action_insulin': "Steady"},                                            # 4: TZD given, insulin Steady
+    {'readmitted': "NO", 'A1Cresult': ">8", 'max_glu_serum': "Norm"},       # 5: CONFLICT
+]
+
+
+def _built(reward_cfg, preprocess_cfg, comp):
+    rcfg = copy.deepcopy(reward_cfg)
+    rcfg['tier1']['compliance_reward'] = comp
+    cohort = make_cohort(*ROWS)
+    rewards = build_rewards(cohort, rcfg, preprocess_cfg)
+    check_rewards(rewards, cohort, rcfg, preprocess_cfg)                     # baseline passes
+    return rewards, cohort, rcfg
+
+
 @pytest.fixture
 def built(reward_cfg, preprocess_cfg):
-    """A valid reward table: every readmitted label present, one non-linked and one first visit."""
-    cohort = make_cohort({'readmitted': "NO"},
-                         {'readmitted': ">30", 'missing_data_flag': 1},
-                         {'readmitted': "<30"},
-                         {'readmitted': ">30", 'is_first_visit': 1})
-    rewards = build_rewards(cohort, reward_cfg, preprocess_cfg)
-    check_rewards(rewards, cohort, reward_cfg)                              # baseline passes
-    return rewards, cohort
+    """A valid Option 2 reward table."""
+    return _built(reward_cfg, preprocess_cfg, False)
+
+
+@pytest.fixture
+def built_option1(reward_cfg, preprocess_cfg):
+    """A valid Option 1 reward table."""
+    return _built(reward_cfg, preprocess_cfg, True)
 
 
 def _set(rewards, row, rule, drug, value):
-    """Set <rule>__<drug> and keep the rule, drug and tier1 totals consistent."""
-    delta = value - int(rewards.loc[row, f"{rule}__{drug}"])
+    """Set <rule>__<drug> and keep the rule, drug and tier1 totals consistent (check 4)."""
+    delta = value - float(rewards.loc[row, f"{rule}__{drug}"])
     for col in (f"{rule}__{drug}", rule, f"tier1__{drug}", "tier1"):
         rewards.loc[row, col] += delta
 
 
-def test_check_3_value_outside_rule_set(built, reward_cfg):
-    rewards, cohort = built
-    _set(rewards, 0, "R07", "insulin", -1)
-    with pytest.raises(ValueError, match="R07__insulin has values outside"):
-        check_rewards(rewards, cohort, reward_cfg)
+def _fails(built, preprocess_cfg, match):
+    rewards, cohort, rcfg = built
+    with pytest.raises(ValueError, match=match):
+        check_rewards(rewards, cohort, rcfg, preprocess_cfg)
 
 
-def test_check_4_tier1_not_the_sum(built, reward_cfg):
-    rewards, cohort = built
-    rewards.loc[0, 'tier1'] += 1
-    with pytest.raises(ValueError, match="tier1 !="):
-        check_rewards(rewards, cohort, reward_cfg)
+def test_check_3_value_outside_signs_times_weight(built, preprocess_cfg):
+    _set(built[0], 2, "R17", "insulin", -1.0)                                # raw -1, not -1/5
+    _fails(built, preprocess_cfg, "check 3: R17__insulin has values outside")
+
+
+def test_check_4_tier1_not_the_sum(built, preprocess_cfg):
+    built[0].loc[0, 'tier1'] += 1
+    _fails(built, preprocess_cfg, "check 4: tier1 !=")
+
+
+def test_check_5_rule_total_above_one(built, preprocess_cfg):
+    _set(built[0], 3, "R12", "rosiglitazone", -1.0)
+    _set(built[0], 3, "R12", "pioglitazone", -1.0)
+    _fails(built, preprocess_cfg, r"check 5: \|R12\| > 1")
+
+
+def test_check_6_penalty_precedence(built_option1, preprocess_cfg):
+    rewards = built_option1[0]
+    assert rewards.loc[2, 'R17__insulin'] == pytest.approx(-0.2)
+    _set(rewards, 2, "R17", "glipizide", 0.2)                                # undo precedence
+    _fails(built_option1, preprocess_cfg, "check 6: R17 has a drug < 0 and another > 0")
 
 
 @pytest.mark.parametrize("row, rule, drug, value", [
-    (1, "R12", "rosiglitazone", -1),         # missing_data_flag
-    (3, "R15p", "pioglitazone", -1),         # first visit
-    (1, "R13", "metformin", 1),              # +1 branch
-    (3, "R14", "pioglitazone", 1),
+    (0, "R11", "metformin", -1.0),            # no RCS
+    (0, "R12", "rosiglitazone", -0.5),        # not a first visit
+    (0, "R15", "insulin", -1.0),              # no TZD
+    (5, "R07", "insulin", -1.0),              # CONFLICT
+    (5, "R17", "insulin", -0.2),              # CONFLICT
 ])
-def test_check_5_linked_rule_on_non_linked_visit(built, reward_cfg, row, rule, drug, value):
-    rewards, cohort = built
-    _set(rewards, row, rule, drug, value)
-    with pytest.raises(ValueError, match=f"{rule} fires on 1 non-linked"):
-        check_rewards(rewards, cohort, reward_cfg)
+def test_check_7_rule_outside_scope(built, preprocess_cfg, row, rule, drug, value):
+    _set(built[0], row, rule, drug, value)
+    _fails(built, preprocess_cfg, f"check 7: {rule} is non-zero")
 
 
-def test_check_5_negative_branch_allowed_on_non_linked_visit(built, reward_cfg):
-    rewards, cohort = built
-    _set(rewards, 1, "R13", "metformin", -1)                                # needs no LINKED
-    check_rewards(rewards, cohort, reward_cfg)
+def test_check_8_r07_and_r17_insulin_together(built, preprocess_cfg):
+    _set(built[0], 2, "R07", "insulin", 1.0)
+    _fails(built, preprocess_cfg, "check 8: R07 and R17__insulin")
 
 
-def test_check_6_r07_and_r17_insulin_together(built, reward_cfg):
-    rewards, cohort = built
-    _set(rewards, 0, "R07", "insulin", 1)
-    _set(rewards, 0, "R17", "insulin", -1)
-    with pytest.raises(ValueError, match="R07 and R17__insulin"):
-        check_rewards(rewards, cohort, reward_cfg)
+@pytest.mark.parametrize("row, rule, drug, value, match", [
+    (0, "R11", "metformin", 1.0, "check 9: R11 > 0"),
+    (3, "R12", "pioglitazone", 0.5, "check 9: R12 > 0"),
+    (4, "R15", "insulin", 1.0, "check 9: R15 > 0 on 1 visits where insulin is not Down"),
+])
+def test_check_9_positive_under_option2(built, preprocess_cfg, row, rule, drug, value, match):
+    _set(built[0], row, rule, drug, value)
+    _fails(built, preprocess_cfg, match)
 
 
-def test_check_7_tier2_range_and_scale(built, reward_cfg):
-    rewards, cohort = built
+def test_check_9_positive_allowed_under_option1(built_option1, preprocess_cfg):
+    rewards, cohort, rcfg = built_option1
+    assert rewards['R11'].eq(0).all() and rewards.loc[3, 'R12'] == pytest.approx(1.0)
+    check_rewards(rewards, cohort, rcfg, preprocess_cfg)
+
+
+def test_check_9b_r17_penalty_without_up(built, preprocess_cfg):
+    _set(built[0], 1, "R17", "insulin", -0.2)                                # insulin Down (D32)
+    _fails(built, preprocess_cfg, "check 9b: R17 < 0 on 1 visits")
+
+
+def test_check_10_tier2_range_and_scale(built, preprocess_cfg):
+    rewards, cohort, rcfg = built
     halved = rewards.assign(tier2_main=rewards['tier2_main'] * 0.5)
     with pytest.raises(ValueError, match="max \\|value\\|"):
-        check_rewards(halved, cohort, reward_cfg)
+        check_rewards(halved, cohort, rcfg, preprocess_cfg)
     rewards.loc[0, 'tier2_run2'] = 1.5
-    with pytest.raises(ValueError, match="outside \\[-1, 1\\]"):
-        check_rewards(rewards, cohort, reward_cfg)
+    _fails(built, preprocess_cfg, "outside \\[-1, 1\\]")
+
+
+def test_summary_names_settings_and_scopes(built, preprocess_cfg):
+    rewards, cohort, rcfg = built
+    text = summarise_rewards(rewards, cohort, {'train': {100, 101, 102}, 'val': {103}, 'test': {104, 105}},
+                             rcfg, preprocess_cfg)
+    for part in ["`compliance_reward: false`", "`weighting: per_rule`", "`a1c_high: ['>7', '>8']`",
+                 "### cohort", "### train", "### val", "### test", "R07 × R15", "R17: CONFLICT"]:
+        assert part in text, part
 
 
 # --- Tier-2 -------------------------------------------------------------------

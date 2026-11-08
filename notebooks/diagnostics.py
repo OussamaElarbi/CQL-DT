@@ -24,10 +24,11 @@ Reward-design diagnostics (Spec E3; IDs R1-R4 so they do not clash with
 D1-D8 or the decisions D1-D22): how often the Tier-1 reward tells the agent
 what to do, and four candidate causes when it does not.
 
-- R1 how often each rule branch fires (descriptive).
-- R2 where a branch could fire (state condition) vs where it did; the
-  linkage budget (descriptive).
-- R3 how much missing labs block R07 and R17 (descriptive).
+- R1 how often each rule branch (sign) fires (descriptive).
+- R2 where each rule could score (tier1.rule_state_conditions) vs where
+  it did; the linkage budget (descriptive).
+- R3 which lab makes a visit HIGH (R07) or CONTROLLED (R17), and how
+  often a drug is given without any lab (descriptive).
 - R4 action variation and the association of the actions with
   readmission: unadjusted (chi-square, Cramér's V, risk difference and
   ratio) and adjusted for the state (logistic regression, LR test).
@@ -58,7 +59,7 @@ from scipy.stats import chi2_contingency, norm
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
 
-from src.rewards.tier1 import RULE_VALUES, _linked, rule_state_conditions
+from src.rewards.tier1 import GIVEN, RULE_KIND, RULE_SIGNS, _linked, lab_source, rule_state_conditions
 
 # decision-rule thresholds (train_diagnostics_spec.md)
 COVERAGE_LEVELS = (0.95, 0.99)          # D1: K95, K99
@@ -78,7 +79,7 @@ NEGLIGIBLE_V = 0.1                      # R4: Cramér's V below this -> negligib
 MIN_DELTA_AUC = 0.01                    # ΔAUC below this and ...
 MIN_DELTA_R2 = 0.005                    # ... Δ McFadden R² below this -> no meaningful adjusted association
 Z95 = 1.96                              # R4c: 95% Wald intervals
-LAB_MAR_NOTE = "labs missing at random, unlikely, upper-bound illustration"   # R3 estimate
+LAB_SOURCES = ["A1C only", "glucose only", "both agree", "CONFLICT"]   # R3, as tier1.lab_source
 
 READMITTED_LEVELS = ["NO", ">30", "<30"]
 CHANGE_LEVELS = ["Down", "Up"]
@@ -460,23 +461,28 @@ def aux_columns_check(train: pd.DataFrame, cfg: dict) -> dict:
 
 # --- Reward-design diagnostics (R1-R4, Spec E3) ----------------------------------
 
-def _fired_branches(rewards: pd.DataFrame) -> pd.DataFrame:
+def _fired_branches(rewards: pd.DataFrame, rule_cfg: dict) -> pd.DataFrame:
     """
-    Boolean <rule>- / <rule>+ per visit: some <rule>__<drug> column scores -1 / +1.
+    Boolean <rule>- / <rule>+ per visit: some <rule>__<drug> column is < 0 / > 0.
 
     Rules and drugs are read from the <rule>__<drug> columns (rules in
-    column order, the - branch before the +), so the columns match
-    tier1.rule_state_conditions. A visit where two drugs of a rule score
-    -1 and +1 counts for both branches, although the rule total is 0.
+    column order, the - branch before the +); the branches are the non-zero
+    tier1.RULE_SIGNS of each rule, so a proscriptive rule has no + branch
+    under Option 2. The columns are float (weighted): only their sign is
+    used. Penalty precedence (D28) means no visit fires both branches of a
+    rule.
     """
     rules = {}
     for col in rewards.columns:
         rule, _, drug = col.partition("__")
-        if rule in RULE_VALUES and drug:
+        if rule in RULE_KIND and drug:
             rules.setdefault(rule, []).append(col)
-    return pd.DataFrame({f"{rule}{'+' if value > 0 else '-'}": rewards[cols].eq(value).any(axis=1)
-                         for rule, cols in rules.items()
-                         for value in sorted(RULE_VALUES[rule] - {0})})
+    out = {}
+    for rule, cols in rules.items():
+        values = rewards[cols].to_numpy(dtype="float64")
+        for sign in sorted(RULE_SIGNS(rule, rule_cfg) - {0}):
+            out[f"{rule}{'+' if sign > 0 else '-'}"] = (np.sign(values) == sign).any(axis=1)
+    return pd.DataFrame(out, index=rewards.index)
 
 
 def _align(rewards: pd.DataFrame, encounter_ids: pd.Series) -> pd.DataFrame:
@@ -487,20 +493,23 @@ def _align(rewards: pd.DataFrame, encounter_ids: pd.Series) -> pd.DataFrame:
     return rewards.set_index('encounter_id').loc[encounter_ids].reset_index()
 
 
-def reward_coverage(rewards_tr: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+def reward_coverage(rewards_tr: pd.DataFrame, rule_cfg: dict, cfg: dict) -> pd.DataFrame:
     """
     R1: how often the Tier-1 rules fire on train visits (descriptive).
 
     - branch: visits where each branch fires (_fired_branches);
-    - visit: visits with any rule != 0 (any <rule>__<drug> != 0, so a
-      visit whose R14 drugs net out to 0 counts), any penalty, any reward,
-      and both a penalty and a reward;
-    - tier1: the distribution of the tier1 sum.
+    - visit: visits with any rule != 0 (any <rule>__<drug> != 0), any
+      penalty, any reward, and both a penalty and a reward (from
+      different rules, D28);
+    - tier1: the distribution of the tier1 sum (float, weighted by D27).
 
     Parameters
     ----------
     rewards_tr : pd.DataFrame
         rewards.csv rows of the train patients.
+    rule_cfg : dict
+        Reward config merged by src.rewards.build.rule_config, with the
+        settings rewards.csv was built with.
     cfg : dict
         Parsed preprocess.yaml, with 'processed_dir'.
 
@@ -510,16 +519,16 @@ def reward_coverage(rewards_tr: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         section, item, visits, share (of train visits). Written to
         R1_reward_coverage.csv.
     """
-    fired = _fired_branches(rewards_tr)
+    fired = _fired_branches(rewards_tr, rule_cfg)
     penalty = fired[[b for b in fired if b.endswith("-")]].any(axis=1)
     reward = fired[[b for b in fired if b.endswith("+")]].any(axis=1)
     visit = {"any rule != 0": fired.any(axis=1), "any penalty": penalty, "any reward": reward,
              "penalty and reward": penalty & reward}
-    tier1 = rewards_tr['tier1'].value_counts().sort_index()
+    tier1 = rewards_tr['tier1'].astype("float64").round(4).value_counts().sort_index()
 
     rows = ([("branch", b, int(fired[b].sum())) for b in fired]
             + [("visit", name, int(mask.sum())) for name, mask in visit.items()]
-            + [("tier1", f"{value:+d}" if value else "0", int(count)) for value, count in tier1.items()])
+            + [("tier1", f"{value:+g}" if value else "0", int(count)) for value, count in tier1.items()])
     result = pd.DataFrame(rows, columns=["section", "item", "visits"])
     result["share"] = result["visits"] / len(rewards_tr)
     result.to_csv(_out_dir(cfg) / "R1_reward_coverage.csv", index=False)
@@ -529,15 +538,16 @@ def reward_coverage(rewards_tr: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 def rule_eligibility(cohort_tr: pd.DataFrame, rewards_tr: pd.DataFrame, rule_cfg: dict,
                      cfg: dict) -> pd.DataFrame:
     """
-    R2: where each branch could fire (state condition) vs where it did (descriptive).
+    R2: where each rule could score (eligible) vs where it did (descriptive).
 
-    Eligible = tier1.rule_state_conditions: the state part of the
-    branch condition, true where some action would make it fire. Fired =
-    _fired_branches on rewards.csv. Totals: visits where any penalty
-    (reward) branch is eligible, and where any fired. Linkage budget (D17):
-    first visits, flagged visits (not first, some
-    linked_requires.zero_flags flag set) and linked visits; the three
-    partition the train visits.
+    Eligible = tier1.rule_state_conditions, one condition per rule: the
+    visits where some action makes the rule non-zero (R15's condition
+    depends on the TZD action, D31). Fired = some <rule>__<drug> != 0,
+    split into fired_neg (< 0) and fired_pos (> 0) by _fired_branches.
+    Total: visits where any rule is eligible, and where any fired.
+    Linkage budget (D17, no rule uses it since S5c): first visits, flagged
+    visits (not first, some linked_requires.zero_flags flag set) and linked
+    visits; the three partition the train visits.
 
     Parameters
     ----------
@@ -554,33 +564,36 @@ def rule_eligibility(cohort_tr: pd.DataFrame, rewards_tr: pd.DataFrame, rule_cfg
     -------
     pd.DataFrame
         section, item, visits (eligible, or the linkage count), share (of
-        train visits), fired, fired_share_of_eligible. Written to
-        R2_rule_eligibility.csv.
+        train visits), fired, fired_neg, fired_pos,
+        fired_share_of_eligible. Written to R2_rule_eligibility.csv.
 
     Raises
     ------
     ValueError
-        If a branch fires on a visit where it is not eligible.
+        If a rule fires on a visit where it is not eligible.
     """
     cohort_tr = cohort_tr.reset_index(drop=True)
     eligible = rule_state_conditions(cohort_tr, rule_cfg)
-    fired = _fired_branches(_align(rewards_tr, cohort_tr['encounter_id']))[eligible.columns]
+    rewards = _align(rewards_tr, cohort_tr['encounter_id'])
+    branches = _fired_branches(rewards, rule_cfg)
+    none = pd.Series(False, index=rewards.index)
+    neg = pd.DataFrame({r: branches.get(f"{r}-", none) for r in eligible})
+    pos = pd.DataFrame({r: branches.get(f"{r}+", none) for r in eligible})
+    fired = neg | pos
     outside = (fired & ~eligible).sum()
     if outside.any():
-        raise ValueError(f"Branches fire where not eligible: {outside[outside > 0].to_dict()}")
+        raise ValueError(f"Rules fire where not eligible: {outside[outside > 0].to_dict()}")
 
-    pairs = {b: (eligible[b], fired[b]) for b in eligible}
-    for sign, name in (("-", "any penalty"), ("+", "any reward")):
-        cols = [b for b in eligible if b.endswith(sign)]
-        pairs[name] = (eligible[cols].any(axis=1), fired[cols].any(axis=1))
+    rows = [{"section": "rule", "item": r, "visits": int(eligible[r].sum()), "fired": int(fired[r].sum()),
+             "fired_neg": int(neg[r].sum()), "fired_pos": int(pos[r].sum())} for r in eligible]
+    rows.append({"section": "total", "item": "any rule", "visits": int(eligible.any(axis=1).sum()),
+                 "fired": int(fired.any(axis=1).sum()), "fired_neg": int(neg.any(axis=1).sum()),
+                 "fired_pos": int(pos.any(axis=1).sum())})
     first = cohort_tr['is_first_visit'].eq(1)
     linked = _linked(cohort_tr, rule_cfg)
     linkage = {"first visits": first, "flagged visits": ~first & ~linked, "linked visits": linked}
+    rows += [{"section": "linkage", "item": name, "visits": int(mask.sum())} for name, mask in linkage.items()]
 
-    rows = ([{"section": "branch" if name in eligible else "total", "item": name,
-              "visits": int(e.sum()), "fired": int(f.sum())} for name, (e, f) in pairs.items()]
-            + [{"section": "linkage", "item": name, "visits": int(mask.sum())}
-               for name, mask in linkage.items()])
     result = pd.DataFrame(rows)
     result.insert(3, "share", result["visits"] / len(cohort_tr))
     result["fired_share_of_eligible"] = result["fired"] / result["visits"].where(result["section"] != "linkage")
@@ -591,22 +604,19 @@ def rule_eligibility(cohort_tr: pd.DataFrame, rewards_tr: pd.DataFrame, rule_cfg
 def lab_dependence(cohort_tr: pd.DataFrame, rewards_tr: pd.DataFrame, rule_cfg: dict,
                    cfg: dict) -> pd.DataFrame:
     """
-    R3: how much missing labs block R07 and R17 (descriptive, plus one estimate).
+    R3: which lab sets the R07 / R17 state, and how often drugs are given without a lab (descriptive).
 
     - labs: A1C measured, glucose measured, either (A1Cresult /
-      max_glu_serum != 'None').
-    - R07: insulin-Up visits split into R07 fires / a lab measured but
-      not high / no lab measured (R07 cannot be evaluated, D18).
-    - R17: for each R17 drug and for any of them, Up visits split into
-      R17 fires / A1C measured but not controlled (not Norm, or glucose
-      high) / A1C not measured.
-    - estimate: R07 firings if every insulin-Up visit had a lab = (share
-      high among measured insulin-Up visits) x (insulin-Up visits). It
-      assumes the labs are missing at random (LAB_MAR_NOTE), so it is an
-      upper-bound illustration, not a result.
-
-    The high / controlled conditions are tier1.rule_state_conditions
-    (R07+, R17-); the firings are checked against rewards.csv.
+      max_glu_serum != 'None'), share of train visits.
+    - R07 / R17 lab source (tier1.lab_source, D25): eligible visits split
+      into A1C only, glucose only, both agree, and the CONFLICT visits
+      (A1C and glucose disagree, so neither rule scores); with the visits
+      where the rule is < 0 and > 0. Shares are of the rule's eligible
+      visits plus the CONFLICT visits.
+    - drug given (a in GIVEN) with any lab: for any kept drug, insulin
+      (R07) and any R17 drug, the visits where it is given and the share
+      of them with A1C or glucose measured. A drug given without a lab
+      cannot be scored by R07 or R17 (D18).
 
     Parameters
     ----------
@@ -623,59 +633,48 @@ def lab_dependence(cohort_tr: pd.DataFrame, rewards_tr: pd.DataFrame, rule_cfg: 
     -------
     pd.DataFrame
         section, item, visits, share, share_of (the denominator of share),
-        note. Written to R3_lab_dependence.csv.
+        neg, pos (rule sections only). Written to R3_lab_dependence.csv.
 
     Raises
     ------
     ValueError
-        If the firings recomputed from the labs differ from rewards.csv.
+        If R07 or R17 is non-zero on a visit with no lab source.
     """
     cohort_tr = cohort_tr.reset_index(drop=True)
     rewards = _align(rewards_tr, cohort_tr['encounter_id'])
-    state = rule_state_conditions(cohort_tr, rule_cfg)
+    sources = lab_source(cohort_tr, rule_cfg)
     a1c = cohort_tr['A1Cresult'].astype(object).ne("None")
     glu = cohort_tr['max_glu_serum'].astype(object).ne("None")
-    up = {d: cohort_tr[f"action_{d}"].astype(object).eq("Up")
-          for d in ["insulin", *rule_cfg['tier1']['rules']['R17']]}
-
+    any_lab = a1c | glu
+    n = len(cohort_tr)
     rows = []
 
-    def add(section, item, mask_or_value, base, base_name, note=""):
-        value = int(mask_or_value.sum()) if isinstance(mask_or_value, pd.Series) else mask_or_value
-        rows.append({"section": section, "item": item, "visits": value,
-                     "share": value / base if base else np.nan, "share_of": base_name, "note": note})
+    def add(section, item, mask, base, base_name, rule=None):
+        row = {"section": section, "item": item, "visits": int(mask.sum()),
+               "share": int(mask.sum()) / base if base else np.nan, "share_of": base_name}
+        if rule:
+            row.update(neg=int((mask & rewards[rule].lt(0)).sum()), pos=int((mask & rewards[rule].gt(0)).sum()))
+        rows.append(row)
 
-    n = len(cohort_tr)
-    for name, mask in {"A1C measured": a1c, "glucose measured": glu, "either measured": a1c | glu}.items():
+    for name, mask in {"A1C measured": a1c, "glucose measured": glu, "either measured": any_lab}.items():
         add("labs", name, mask, n, "train visits")
 
-    def split(section, drug_up, condition, measured, rule, scored):
-        """Up visits -> fires / measured, condition not met / not measured; firings checked vs scored."""
-        fires = drug_up & condition
-        if not fires.equals(scored):
-            raise ValueError(f"{section}: {int(fires.sum())} firings from the labs, "
-                             f"{int(scored.sum())} in rewards.csv.")
-        total = int(drug_up.sum())
-        add(section, "Up visits", drug_up, n, "train visits")
-        add(section, f"{rule} fires", fires, total, "Up visits")
-        add(section, "measured, condition not met", drug_up & measured & ~condition, total, "Up visits")
-        add(section, "not measured", drug_up & ~measured, total, "Up visits")
-        return fires, total
+    for rule, state in (("R07", "HIGH"), ("R17", "CONTROLLED")):
+        unsourced = rewards[rule].ne(0) & ~sources[rule].isin(LAB_SOURCES[:3])
+        if unsourced.any():
+            raise ValueError(f"{rule} is non-zero on {int(unsourced.sum())} visits with no lab source.")
+        section = f"{rule}: lab source"
+        base = int(sources[rule].isin(LAB_SOURCES).sum())
+        for source in LAB_SOURCES:
+            add(section, source, sources[rule].eq(source), base, f"{state} + CONFLICT visits", rule)
 
-    r07, n_up = split("R07: insulin", up["insulin"], state["R07+"], a1c | glu, "R07",
-                      rewards['R07__insulin'].eq(1))
-    r17_drugs = rule_cfg['tier1']['rules']['R17']
-    for d in r17_drugs:
-        split(f"R17: {d}", up[d], state["R17-"], a1c, "R17", rewards[f"R17__{d}"].eq(-1))
-    split("R17: any drug", pd.concat([up[d] for d in r17_drugs], axis=1).any(axis=1),
-          state["R17-"], a1c, "R17", rewards[[f"R17__{d}" for d in r17_drugs]].eq(-1).any(axis=1))
-
-    n_measured = int((up["insulin"] & (a1c | glu)).sum())
-    share_high = int(r07.sum()) / n_measured
-    add("estimate", "R07 share high among measured insulin-Up", int(r07.sum()), n_measured,
-        "measured insulin-Up visits", LAB_MAR_NOTE)
-    add("estimate", "R07 firings if every insulin-Up visit had a lab", round(share_high * n_up), n_up,
-        "Up visits", LAB_MAR_NOTE)
+    given = {d: cohort_tr[f"action_{d}"].astype(object).isin(GIVEN) for d in rule_cfg['kept_medications']}
+    groups = {"any kept drug": list(given), "insulin (R07)": ["insulin"],
+              "any R17 drug": list(rule_cfg['tier1']['rules']['R17'])}
+    for name, drugs in groups.items():
+        mask = pd.concat([given[d] for d in drugs], axis=1).any(axis=1)
+        add("drug given", name, mask, n, "train visits")
+        add("drug given", f"{name}, with any lab", mask & any_lab, int(mask.sum()), f"{name} given")
 
     result = pd.DataFrame(rows)
     result.to_csv(_out_dir(cfg) / "R3_lab_dependence.csv", index=False)
@@ -889,15 +888,15 @@ def action_variation_and_outcome(train: pd.DataFrame, val: pd.DataFrame, cohort_
 # --- R1-R4 charts (saved next to the tables as .png) -----------------------------
 
 def plot_reward_coverage(r1: pd.DataFrame, cfg: dict) -> plt.Figure:
-    """R1: visits with the penalty and the reward branch firing, per rule."""
+    """R1: visits with the penalty (< 0) and the reward (> 0) branch firing, per rule."""
     branch = r1[r1["section"] == "branch"].copy()
     branch["rule"], branch["sign"] = branch["item"].str[:-1], branch["item"].str[-1]
     table = branch.pivot(index="rule", columns="sign", values="visits").reindex(
         branch["rule"].unique()).reindex(columns=["-", "+"]).fillna(0)
     fig, ax = plt.subplots(figsize=(8, 3.5))
     x = np.arange(len(table))
-    ax.bar(x - 0.2, table["-"], 0.4, label="penalty (−1)", color="#c0504d")
-    ax.bar(x + 0.2, table["+"], 0.4, label="reward (+1)", color="#4f81bd")
+    ax.bar(x - 0.2, table["-"], 0.4, label="penalty (< 0)", color="#c0504d")
+    ax.bar(x + 0.2, table["+"], 0.4, label="reward (> 0)", color="#4f81bd")
     ax.set_xticks(x, table.index)
     ax.set_ylabel("train visits")
     ax.set_title("R1: visits where each rule branch fires")
@@ -909,8 +908,8 @@ def plot_reward_coverage(r1: pd.DataFrame, cfg: dict) -> plt.Figure:
 
 
 def plot_rule_eligibility(r2: pd.DataFrame, cfg: dict) -> plt.Figure:
-    """R2: eligible visits (light) with the fired visits (dark) drawn over them, per branch."""
-    branch = r2[r2["section"] == "branch"].iloc[::-1]
+    """R2: eligible visits (light) with the fired visits (dark) drawn over them, per rule."""
+    branch = r2[r2["section"] == "rule"].iloc[::-1]
     fig, ax = plt.subplots(figsize=(8, 3.8))
     y = np.arange(len(branch))
     ax.barh(y, branch["visits"], color="#d9d9d9", label="eligible (state allows it)")
@@ -929,25 +928,25 @@ def plot_rule_eligibility(r2: pd.DataFrame, cfg: dict) -> plt.Figure:
 
 
 def plot_lab_dependence(r3: pd.DataFrame, cfg: dict) -> plt.Figure:
-    """R3: Up visits of insulin (R07) and of any R17 drug, split by rule outcome and lab status."""
-    parts = ["fires", "measured, condition not met", "not measured"]
-    colors = ["#4f81bd", "#a6a6a6", "#c0504d"]
-    sections = ["R07: insulin", "R17: any drug"]
+    """R3: R07 (HIGH) and R17 (CONTROLLED) visits by lab source, CONFLICT included."""
+    colors = ["#4f81bd", "#9bbb59", "#404040", "#c0504d"]
+    sections = ["R07: lab source", "R17: lab source"]
     fig, ax = plt.subplots(figsize=(8, 2.4))
     for yi, section in enumerate(sections):
-        rows = r3[(r3["section"] == section) & (r3["share_of"] == "Up visits")]
+        rows = r3[r3["section"] == section].set_index("item").reindex(LAB_SOURCES)
         left = 0.0
-        for part, color, (_, row) in zip(parts, colors, rows.iterrows()):
-            ax.barh(yi, row["share"], left=left, color=color, label=part if yi == 0 else None)
-            if row["share"] > 0.04:
-                ax.text(left + row["share"] / 2, yi, f"{row['visits']:,}", ha="center", va="center",
+        for source, color in zip(LAB_SOURCES, colors):
+            share, visits = rows.loc[source, "share"], int(rows.loc[source, "visits"])
+            ax.barh(yi, share, left=left, color=color, label=source if yi == 0 else None)
+            if share > 0.04:
+                ax.text(left + share / 2, yi, f"{visits:,}", ha="center", va="center",
                         color="white", fontsize=8)
-            left += row["share"]
-    ax.set_yticks(range(len(sections)), [f"{s} Up" for s in sections])
+            left += share
+    ax.set_yticks(range(len(sections)), ["R07 (HIGH)", "R17 (CONTROLLED)"])
     ax.set_xlim(0, 1)
     ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
-    ax.set_title("R3: Up visits by rule outcome and lab status")
-    ax.legend(frameon=False, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.25))
+    ax.set_title("R3: which lab sets the rule's state (train)")
+    ax.legend(frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.25))
     ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
     fig.savefig(_out_dir(cfg) / "R3_lab_dependence.png", dpi=150)
@@ -1011,18 +1010,20 @@ def reward_summary_rows(r1: pd.DataFrame, r2: pd.DataFrame, r3: pd.DataFrame,
 
     # R2
     tot = r2.set_index("item")
-    r2_text = "; ".join(
-        [f"{name} eligible {tot.loc[name, 'visits']:,} ({tot.loc[name, 'share']:.1%}), "
-         f"fired {tot.loc[name, 'fired']:,.0f}" for name in ("any penalty", "any reward")]
-        + [f"linked {tot.loc['linked visits', 'visits']:,} ({tot.loc['linked visits', 'share']:.1%})"])
+    r2_text = (f"any rule eligible {tot.loc['any rule', 'visits']:,} ({tot.loc['any rule', 'share']:.1%}), "
+               f"fired {tot.loc['any rule', 'fired']:,.0f} (< 0: {tot.loc['any rule', 'fired_neg']:,.0f}, "
+               f"> 0: {tot.loc['any rule', 'fired_pos']:,.0f}); "
+               f"linked {tot.loc['linked visits', 'visits']:,} ({tot.loc['linked visits', 'share']:.1%})")
 
     # R3
     labs = "/".join(f"{get(r3, 'labs', item, 'share'):.1%}"
                     for item in ("A1C measured", "glucose measured", "either measured"))
-    r3_text = (f"insulin-Up visits without a lab: {get(r3, 'R07: insulin', 'not measured'):,} of "
-               f"{get(r3, 'R07: insulin', 'Up visits'):,} "
-               f"({get(r3, 'R07: insulin', 'not measured', 'share'):.1%}); "
-               f"A1C/glucose/either measured {labs}")
+    def sources(rule):
+        return ", ".join(f"{item} {get(r3, f'{rule}: lab source', item):,}" for item in LAB_SOURCES)
+
+    r3_text = (f"A1C/glucose/either measured {labs}; R07: {sources('R07')}; R17: {sources('R17')}; "
+               f"any drug given with a lab: "
+               f"{get(r3, 'drug given', 'any kept drug, with any lab', 'share'):.1%}")
 
     # R4
     variation, assoc, risk, logit = r4["variation"], r4["association"].set_index("table"), \
@@ -1049,7 +1050,7 @@ def reward_summary_rows(r1: pd.DataFrame, r2: pd.DataFrame, r3: pd.DataFrame,
     return [
         ("R1", "How often does Tier-1 fire?", r1_text, "descriptive", "Report in Chapter 3; supports L13"),
         ("R2", "Where could rules act?", r2_text, "descriptive", "\"Fence vs signpost\" figure"),
-        ("R3", "Do missing labs block rules?", r3_text, "descriptive", "Report as a limitation (L08)"),
+        ("R3", "Which labs drive R07/R17?", r3_text, "descriptive", "Report as a limitation (L08)"),
         ("R4", "Do actions carry outcome signal?", r4_text,
          f"V < {NEGLIGIBLE_V} (Cohen 1988, pre-2019) → \"negligible association\"",
          "Negligible association: supports the non-inferiority framing" if negligible

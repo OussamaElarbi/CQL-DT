@@ -1,34 +1,18 @@
-section,item,visits,share,share_of,note
-labs,A1C measured,4199,0.14348197505552707,train visits,
-labs,glucose measured,1644,0.05617631983598155,train visits,
-labs,either measured,5802,0.198257303946694,train visits,
-R07: insulin,Up visits,3679,0.12571330941397574,train visits,
-R07: insulin,R07 fires,532,0.14460451209567818,Up visits,
-R07: insulin,"measured, condition not met",383,0.10410437618918185,Up visits,
-R07: insulin,not measured,2764,0.75129111171514,Up visits,
-R17: insulin,Up visits,3679,0.12571330941397574,train visits,
-R17: insulin,R17 fires,157,0.042674639847784725,Up visits,
-R17: insulin,"measured, condition not met",599,0.16281598260396846,Up visits,
-R17: insulin,not measured,2923,0.7945093775482468,Up visits,
-R17: glimepiride,Up visits,103,0.0035195626174611312,train visits,
-R17: glimepiride,R17 fires,6,0.05825242718446602,Up visits,
-R17: glimepiride,"measured, condition not met",26,0.2524271844660194,Up visits,
-R17: glimepiride,not measured,71,0.6893203883495146,Up visits,
-R17: glyburide,Up visits,239,0.00816675209294379,train visits,
-R17: glyburide,R17 fires,9,0.03765690376569038,Up visits,
-R17: glyburide,"measured, condition not met",37,0.15481171548117154,Up visits,
-R17: glyburide,not measured,193,0.8075313807531381,Up visits,
-R17: glipizide,Up visits,220,0.0075175123868101825,train visits,
-R17: glipizide,R17 fires,13,0.05909090909090909,Up visits,
-R17: glipizide,"measured, condition not met",32,0.14545454545454545,Up visits,
-R17: glipizide,not measured,175,0.7954545454545454,Up visits,
-R17: repaglinide,Up visits,37,0.0012643089014180763,train visits,
-R17: repaglinide,R17 fires,0,0.0,Up visits,
-R17: repaglinide,"measured, condition not met",11,0.2972972972972973,Up visits,
-R17: repaglinide,not measured,26,0.7027027027027027,Up visits,
-R17: any drug,Up visits,4193,0.14327695199043225,train visits,
-R17: any drug,R17 fires,182,0.04340567612687813,Up visits,
-R17: any drug,"measured, condition not met",682,0.16265203911280707,Up visits,
-R17: any drug,not measured,3329,0.7939422847603148,Up visits,
-estimate,R07 share high among measured insulin-Up,532,0.5814207650273224,measured insulin-Up visits,"labs missing at random, unlikely, upper-bound illustration"
-estimate,R07 firings if every insulin-Up visit had a lab,2139,0.5814079913019843,Up visits,"labs missing at random, unlikely, upper-bound illustration"
+section,item,visits,share,share_of,neg,pos
+labs,A1C measured,4199,0.14348197505552707,train visits,,
+labs,glucose measured,1644,0.05617631983598155,train visits,,
+labs,either measured,5802,0.198257303946694,train visits,,
+R07: lab source,A1C only,2904,0.7793880837359098,HIGH + CONFLICT visits,925.0,1979.0
+R07: lab source,glucose only,786,0.2109500805152979,HIGH + CONFLICT visits,259.0,527.0
+R07: lab source,both agree,26,0.006977992485238862,HIGH + CONFLICT visits,20.0,6.0
+R07: lab source,CONFLICT,10,0.0026838432635534087,HIGH + CONFLICT visits,0.0,0.0
+R17: lab source,A1C only,1254,0.6011505273250239,CONTROLLED + CONFLICT visits,182.0,0.0
+R17: lab source,glucose only,817,0.3916586768935762,CONTROLLED + CONFLICT visits,61.0,0.0
+R17: lab source,both agree,5,0.0023969319271332696,CONTROLLED + CONFLICT visits,0.0,0.0
+R17: lab source,CONFLICT,10,0.004793863854266539,CONTROLLED + CONFLICT visits,0.0,0.0
+drug given,any kept drug,23126,0.7902272338971468,train visits,,
+drug given,"any kept drug, with any lab",4826,0.2086828677678803,any kept drug given,,
+drug given,insulin (R07),16084,0.5495984964975227,train visits,,
+drug given,"insulin (R07), with any lab",3585,0.22289231534444168,insulin (R07) given,,
+drug given,any R17 drug,20874,0.7132752434648898,train visits,,
+drug given,"any R17 drug, with any lab",4460,0.21366292996071667,any R17 drug given,,

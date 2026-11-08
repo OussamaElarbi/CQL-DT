@@ -1,29 +1,33 @@
-# Reward definition (Spec S5). Read by src/rewards; never by preprocessing.
+# Reward definition (Spec S5, rules S5c). Read by src/rewards; never by preprocessing.
 input_path: data/processed/preprocessed_data.csv
 output_dir: data/processed/rewards          # rewards.csv + rewards_summary.md
 preprocess_config: configs/preprocess.yaml  # for kept_medications, drug_classes, diag_columns
 
-labs:
-  a1c_high: [">8"]
+labs:                                       # D25 lab states; 'None' never satisfies a condition (D18)
+  a1c_high: [">7", ">8"]                    # D29: R07 HIGH. [">8"] = ADA 1998-2002 action threshold (ablation)
+  a1c_above_goal: [">7", ">8"]              # D25: CONFLICT with glucose Norm
   a1c_norm: ["Norm"]
-  glucose_high: [">200", ">300"]            # ADA 2008 §VIII.A: random BG >=200 mg/dl (L14)
+  glucose_high: [">200", ">300"]            # ADA 2008 S38: random BG >=200 mg/dl
+  glucose_norm: ["Norm"]
 diag_groups:                                # groups from encoding.ICD9_GROUPS (D4)
   heart_failure: [HeartFailure]
   r11_conditions: [RenalFailure, COPD, Septicaemia]
-linked_requires:                            # D17
+linked_requires:                            # D17; used by the diagnostics only (D30)
   zero_flags: [missing_data_flag, regimen_change_flag]
   not_first_visit: true
 
 tier1:
+  compliance_reward: false                  # D26: false = Option 2 (main), true = Option 1 (ablation)
+  weighting: per_rule                       # D27: per_rule (1/n) | none (1)
   rules:                                    # rule -> drugs it is attributed to (D14)
     R07:  [insulin]
     R11:  [metformin]
     R12:  [rosiglitazone, pioglitazone]
     R13:  [metformin]
     R14:  [rosiglitazone, pioglitazone]
-    R15p: [rosiglitazone, pioglitazone]
+    R15:  [insulin]
     R17:  [insulin, glimepiride, glyburide, glipizide, repaglinide]
-  enabled: [R07, R11, R12, R13, R14, R15p, R17]   # a rule left out scores 0 (for ablations)
+  enabled: [R07, R11, R12, R13, R14, R15, R17]   # a rule left out scores 0 (for ablations)
 
 tier2:                                      # D15: raw values, divided by max |value|
   variants:
