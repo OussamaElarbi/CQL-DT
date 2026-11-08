@@ -1,0 +1,93 @@
+{
+  "tier1": {
+    "compliance_reward": false,
+    "scoring": "per_rule",
+    "enabled": [
+      "R07",
+      "R11",
+      "R12",
+      "R13",
+      "R14",
+      "R15",
+      "R17"
+    ],
+    "rules": {
+      "R07": [
+        "insulin"
+      ],
+      "R11": [
+        "metformin"
+      ],
+      "R12": [
+        "rosiglitazone",
+        "pioglitazone"
+      ],
+      "R13": [
+        "metformin"
+      ],
+      "R14": [
+        "rosiglitazone",
+        "pioglitazone"
+      ],
+      "R15": [
+        "insulin"
+      ],
+      "R17": [
+        "insulin",
+        "glimepiride",
+        "glyburide",
+        "glipizide",
+        "repaglinide"
+      ]
+    }
+  },
+  "ages": {
+    "older_adult": [
+      "[60-70)",
+      "[70-80)",
+      "[80-90)",
+      "[90-100)"
+    ]
+  },
+  "labs": {
+    "a1c_high": [
+      ">7",
+      ">8"
+    ],
+    "a1c_above_goal": [
+      ">7",
+      ">8"
+    ],
+    "a1c_norm": [
+      "Norm"
+    ],
+    "glucose_high": [
+      ">200",
+      ">300"
+    ],
+    "glucose_norm": [
+      "Norm"
+    ]
+  },
+  "tier2": {
+    "variants": {
+      "main": {
+        "NO": 1,
+        ">30": -1,
+        "<30": -2
+      },
+      "run2": {
+        "NO": 2,
+        ">30": -1,
+        "<30": -2
+      },
+      "run3": {
+        "NO": 1,
+        ">30": 0,
+        "<30": -2
+      }
+    }
+  },
+  "rewards_sha256": "10962f76a7f1d64d0baba374cc65d78fac10276d5a9bec447a35b44438323984",
+  "created_utc": "2026-11-08T06:42:57+00:00"
+}

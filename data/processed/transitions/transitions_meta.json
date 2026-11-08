@@ -1,0 +1,306 @@
+{
+  "spec": "S6 v2",
+  "created_utc": "2026-11-08T06:42:58+00:00",
+  "state_columns": [
+    "race__Caucasian",
+    "race__AfricanAmerican",
+    "race__Hispanic",
+    "race__Asian",
+    "race__Other",
+    "race__Unknown",
+    "gender__Female",
+    "gender__Male",
+    "age__[20-30)",
+    "age__[30-40)",
+    "age__[40-50)",
+    "age__[50-60)",
+    "age__[60-70)",
+    "age__[70-80)",
+    "age__[80-90)",
+    "age__[90-100)",
+    "admission_type_id__Emergency",
+    "admission_type_id__Elective",
+    "admission_type_id__Unknown",
+    "admission_source_id__EmergencyRoom",
+    "admission_source_id__Referral",
+    "admission_source_id__Transfer",
+    "admission_source_id__Unknown",
+    "discharge_disposition_id__Home",
+    "discharge_disposition_id__HomeWithServices",
+    "discharge_disposition_id__Institutional",
+    "discharge_disposition_id__AcuteTransfer",
+    "discharge_disposition_id__LeftAMA",
+    "discharge_disposition_id__Unknown",
+    "diag_1__HeartFailure",
+    "diag_1__RenalFailure",
+    "diag_1__COPD",
+    "diag_1__Septicaemia",
+    "diag_1__Circulatory",
+    "diag_1__Respiratory",
+    "diag_1__Digestive",
+    "diag_1__Diabetes",
+    "diag_1__Injury",
+    "diag_1__Musculoskeletal",
+    "diag_1__Genitourinary",
+    "diag_1__Neoplasms",
+    "diag_1__Other",
+    "diag_1__Unknown",
+    "diag_2__HeartFailure",
+    "diag_2__RenalFailure",
+    "diag_2__COPD",
+    "diag_2__Septicaemia",
+    "diag_2__Circulatory",
+    "diag_2__Respiratory",
+    "diag_2__Digestive",
+    "diag_2__Diabetes",
+    "diag_2__Injury",
+    "diag_2__Musculoskeletal",
+    "diag_2__Genitourinary",
+    "diag_2__Neoplasms",
+    "diag_2__Other",
+    "diag_2__Unknown",
+    "diag_3__HeartFailure",
+    "diag_3__RenalFailure",
+    "diag_3__COPD",
+    "diag_3__Septicaemia",
+    "diag_3__Circulatory",
+    "diag_3__Respiratory",
+    "diag_3__Digestive",
+    "diag_3__Diabetes",
+    "diag_3__Injury",
+    "diag_3__Musculoskeletal",
+    "diag_3__Genitourinary",
+    "diag_3__Neoplasms",
+    "diag_3__Other",
+    "diag_3__Unknown",
+    "A1Cresult__None",
+    "A1Cresult__Norm",
+    "A1Cresult__>7",
+    "A1Cresult__>8",
+    "max_glu_serum__None",
+    "max_glu_serum__Norm",
+    "max_glu_serum__>200",
+    "max_glu_serum__>300",
+    "prev_readmission_window__NoPriorHistory",
+    "prev_readmission_window__Within30",
+    "prev_readmission_window__After30",
+    "prev_readmission_window__Unknown",
+    "prev_action_metformin__NoPriorHistory",
+    "prev_action_metformin__No",
+    "prev_action_metformin__Down",
+    "prev_action_metformin__Steady",
+    "prev_action_metformin__Up",
+    "prev_action_metformin__Unknown",
+    "prev_action_insulin__NoPriorHistory",
+    "prev_action_insulin__No",
+    "prev_action_insulin__Down",
+    "prev_action_insulin__Steady",
+    "prev_action_insulin__Up",
+    "prev_action_insulin__Unknown",
+    "prev_action_repaglinide__NoPriorHistory",
+    "prev_action_repaglinide__No",
+    "prev_action_repaglinide__Down",
+    "prev_action_repaglinide__Steady",
+    "prev_action_repaglinide__Up",
+    "prev_action_repaglinide__Unknown",
+    "prev_action_glimepiride__NoPriorHistory",
+    "prev_action_glimepiride__No",
+    "prev_action_glimepiride__Down",
+    "prev_action_glimepiride__Steady",
+    "prev_action_glimepiride__Up",
+    "prev_action_glimepiride__Unknown",
+    "prev_action_glyburide__NoPriorHistory",
+    "prev_action_glyburide__No",
+    "prev_action_glyburide__Down",
+    "prev_action_glyburide__Steady",
+    "prev_action_glyburide__Up",
+    "prev_action_glyburide__Unknown",
+    "prev_action_glipizide__NoPriorHistory",
+    "prev_action_glipizide__No",
+    "prev_action_glipizide__Down",
+    "prev_action_glipizide__Steady",
+    "prev_action_glipizide__Up",
+    "prev_action_glipizide__Unknown",
+    "prev_action_rosiglitazone__NoPriorHistory",
+    "prev_action_rosiglitazone__No",
+    "prev_action_rosiglitazone__Down",
+    "prev_action_rosiglitazone__Steady",
+    "prev_action_rosiglitazone__Up",
+    "prev_action_rosiglitazone__Unknown",
+    "prev_action_pioglitazone__NoPriorHistory",
+    "prev_action_pioglitazone__No",
+    "prev_action_pioglitazone__Down",
+    "prev_action_pioglitazone__Steady",
+    "prev_action_pioglitazone__Up",
+    "prev_action_pioglitazone__Unknown",
+    "time_in_hospital",
+    "num_lab_procedures",
+    "num_procedures",
+    "number_outpatient",
+    "number_emergency",
+    "number_inpatient",
+    "number_diagnoses",
+    "rolling_avg_time_in_hospital",
+    "missing_data_flag",
+    "regimen_change_flag"
+  ],
+  "action_columns": [
+    "action_metformin",
+    "action_insulin",
+    "action_repaglinide",
+    "action_glimepiride",
+    "action_glyburide",
+    "action_glipizide",
+    "action_rosiglitazone",
+    "action_pioglitazone"
+  ],
+  "action_levels": [
+    "No",
+    "Down",
+    "Steady",
+    "Up"
+  ],
+  "rules": [
+    "R07",
+    "R11",
+    "R12",
+    "R13",
+    "R14",
+    "R15",
+    "R17"
+  ],
+  "tier2_variants": [
+    "main",
+    "run2",
+    "run3"
+  ],
+  "rewards_meta": {
+    "tier1": {
+      "compliance_reward": false,
+      "scoring": "per_rule",
+      "enabled": [
+        "R07",
+        "R11",
+        "R12",
+        "R13",
+        "R14",
+        "R15",
+        "R17"
+      ],
+      "rules": {
+        "R07": [
+          "insulin"
+        ],
+        "R11": [
+          "metformin"
+        ],
+        "R12": [
+          "rosiglitazone",
+          "pioglitazone"
+        ],
+        "R13": [
+          "metformin"
+        ],
+        "R14": [
+          "rosiglitazone",
+          "pioglitazone"
+        ],
+        "R15": [
+          "insulin"
+        ],
+        "R17": [
+          "insulin",
+          "glimepiride",
+          "glyburide",
+          "glipizide",
+          "repaglinide"
+        ]
+      }
+    },
+    "ages": {
+      "older_adult": [
+        "[60-70)",
+        "[70-80)",
+        "[80-90)",
+        "[90-100)"
+      ]
+    },
+    "labs": {
+      "a1c_high": [
+        ">7",
+        ">8"
+      ],
+      "a1c_above_goal": [
+        ">7",
+        ">8"
+      ],
+      "a1c_norm": [
+        "Norm"
+      ],
+      "glucose_high": [
+        ">200",
+        ">300"
+      ],
+      "glucose_norm": [
+        "Norm"
+      ]
+    },
+    "tier2": {
+      "variants": {
+        "main": {
+          "NO": 1,
+          ">30": -1,
+          "<30": -2
+        },
+        "run2": {
+          "NO": 2,
+          ">30": -1,
+          "<30": -2
+        },
+        "run3": {
+          "NO": 1,
+          ">30": 0,
+          "<30": -2
+        }
+      }
+    },
+    "rewards_sha256": "10962f76a7f1d64d0baba374cc65d78fac10276d5a9bec447a35b44438323984",
+    "created_utc": "2026-11-08T06:42:57+00:00"
+  },
+  "splits": {
+    "train": {
+      "n": 29265,
+      "patients": 10636,
+      "terminal": 10636,
+      "bootstrapped": 18629,
+      "link_flag_next": 5549,
+      "tier1_fires": 6986,
+      "tier1_mean": -0.11358277806253203
+    },
+    "val": {
+      "n": 6293,
+      "patients": 2279,
+      "terminal": 2279,
+      "bootstrapped": 4014,
+      "link_flag_next": 1153,
+      "tier1_fires": 1465,
+      "tier1_mean": -0.10344827586206896
+    },
+    "test": {
+      "n": 6270,
+      "patients": 2279,
+      "terminal": 2279,
+      "bootstrapped": 3991,
+      "link_flag_next": 1160,
+      "tier1_fires": 1448,
+      "tier1_mean": -0.10334928229665072
+    }
+  },
+  "input_sha256": {
+    "data/processed/train/train.csv": "c0691c8947f560b9df25d7c0c60719de87692cb6c74ad51b4dccb4f5b349441e",
+    "data/processed/val/val.csv": "54d9685a17ff23e767f00023b89d894728b6a8a25623405a8034899af5427848",
+    "data/processed/test/test.csv": "4aad86b126a35ddd73129940bb0fe8064e52f5aa13c61956d0b46f15a9d3083e",
+    "data/processed/rewards/rewards.csv": "10962f76a7f1d64d0baba374cc65d78fac10276d5a9bec447a35b44438323984",
+    "data/processed/feature_columns.json": "600c2a017b5926c1630c7770b6ef9fa1f2159173694b6e96cf8f0ce12623dd27"
+  }
+}

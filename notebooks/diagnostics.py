@@ -13,8 +13,8 @@ pipeline. The decisions are made from the output.
 - D4 outcome balance across splits -> stratified split needed? (two-
   proportion z-test on the patient-level <30 share).
 - D5 sparse one-hot state columns -> levels to remove or merge.
-- D6 trajectory length and transition count (sliding window, Eq. 3.37)
-  -> replay buffer size.
+- D6 trajectory length and transition count (one transition per visit,
+  D19) -> replay buffer size.
 - D7 prevalence of the binary state flags (cfg['binary_columns'],
   pipeline decision D5) per split (descriptive).
 - D8 aux columns (cfg['aux_columns'], pipeline decision D6): present for
@@ -68,9 +68,6 @@ SUPPORT_LEVELS = (5, 10, 20, 50)        # D1: support profile, joint actions see
 RARE_CHANGE_SHARE = 0.01                # D3: Down + Up share below this is flagged
 STRATIFY_ALPHA = 0.05                   # D4: any p < this -> consider stratifying
 RARE_PREVALENCE = 0.001                 # D5: 0 < prevalence < this -> rare
-HORIZON = 3                             # D6: sliding-window horizon H (Eq. 3.37)
-# Table 3.16 value from the 45,416-visit cohort; update after Table 3.16 is revised
-THESIS_REPLAY_BUFFER = 30_263           # D6: thesis Table 3.16
 
 # reward-design thresholds (Spec E3)
 JOINT_MIN_VISITS = 20                   # R4c: joint regimens seen fewer times are pooled as 'other'
@@ -336,20 +333,17 @@ def trajectory_stats(train: pd.DataFrame, cfg: dict) -> dict:
     """
     D6: encounters per patient (T_i) and transition count.
 
-    n_transitions_sliding_window follows thesis Eq. 3.37 with horizon
-    H = HORIZON (3): a window of H consecutive encounters slides over each
-    trajectory and contributes H - 1 transitions, so a patient with
-    T_i >= H gives (T_i - H + 1) * (H - 1) transitions and a patient with
-    T_i = 2 gives 1. n_transitions_unique = sum of (T_i - 1) counts each
-    consecutive pair once. matches_thesis compares the sliding-window count
-    with the replay buffer size in Table 3.16.
+    One transition per visit (D19, Spec S6): a patient with T_i visits
+    gives T_i - 1 bootstrapped transitions (s_t -> s_{t+1}) and one
+    terminal transition at the last visit. There is no sliding window, so
+    n_transitions = the number of visits, n_terminal = the number of
+    patients and n_bootstrapped = Σ(T_i − 1).
 
     Returns
     -------
     dict
-        n_patients, n_encounters, T_describe, T_distribution, horizon,
-        n_transitions_sliding_window, n_transitions_unique,
-        thesis_replay_buffer and matches_thesis. Written to
+        n_patients, n_encounters, T_describe, T_distribution,
+        n_transitions, n_terminal and n_bootstrapped. Written to
         D6_trajectory_stats.json.
 
     Raises
@@ -362,20 +356,15 @@ def trajectory_stats(train: pd.DataFrame, cfg: dict) -> dict:
     if T.min() < cfg['min_encounters_per_patient']:
         raise ValueError(f"A patient has {T.min()} encounters, below "
                          f"min_encounters_per_patient={cfg['min_encounters_per_patient']}.")
-    # Eq. 3.37: T_i >= H -> (T_i - H + 1) windows x (H - 1) transitions; shorter -> T_i - 1
-    per_patient = np.where(T >= HORIZON, (T - HORIZON + 1) * (HORIZON - 1), T - 1)
-    n_sliding = int(per_patient.sum())
-
+    # D19: one transition per visit = T_i - 1 bootstrapped + 1 terminal per patient
     result = {
         "n_patients": int(len(T)),
         "n_encounters": int(T.sum()),
         "T_describe": {k: float(v) for k, v in T.describe().items()},
         "T_distribution": {str(k): int(v) for k, v in T.value_counts().sort_index().items()},
-        "horizon": HORIZON,
-        "n_transitions_sliding_window": n_sliding,
-        "n_transitions_unique": int((T - 1).sum()),
-        "thesis_replay_buffer": THESIS_REPLAY_BUFFER,
-        "matches_thesis": n_sliding == THESIS_REPLAY_BUFFER,
+        "n_transitions": int(T.sum()),
+        "n_terminal": int(len(T)),
+        "n_bootstrapped": int((T - 1).sum()),
     }
     _write_json(result, _out_dir(cfg) / "D6_trajectory_stats.json")
     return result
@@ -1134,12 +1123,10 @@ def write_summary(d1: dict, d2: pd.DataFrame, d3: pd.DataFrame, d4: pd.DataFrame
              f"Review (merge or document): {', '.join(rare)}" if rare else "",
          ])) or "Nothing to remove or review"),
         ("D6", "Horizon & buffer",
-         f"sliding window (Eq. 3.37, H={d6['horizon']}) = {d6['n_transitions_sliding_window']:,}; "
-         f"unique Σ(T_i − 1) = {d6['n_transitions_unique']:,} (thesis: {THESIS_REPLAY_BUFFER:,})",
-         "sliding window matches Table 3.16?",
-         "Matches Table 3.16" if d6["matches_thesis"]
-         else f"Mismatch ({d6['n_transitions_sliding_window'] - THESIS_REPLAY_BUFFER:+,}): "
-              "update Table 3.16 or the transition definition"),
+         f"transitions = {d6['n_transitions']:,} ({d6['n_bootstrapped']:,} bootstrapped + "
+         f"{d6['n_terminal']:,} terminal)",
+         "one transition per visit (D19)",
+         "Update Table 3.16 and Algorithm 1 (no H = 3 window)"),
         ("D7", "Binary state flags", f"prevalence train/val/test: {flag_text}", "descriptive",
          "Flag prevalence per split, reported only"),
         ("D8", "Aux columns",

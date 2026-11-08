@@ -1,6 +1,7 @@
 """
 Reward entry point: builds the Tier-1 and Tier-2 rewards from the Phase 3
-cohort and writes <output_dir>/rewards.csv and <output_dir>/rewards_summary.md.
+cohort and writes <output_dir>/rewards.csv, <output_dir>/rewards_summary.md and
+<output_dir>/rewards_meta.json (the build's settings and the rewards.csv hash, D35).
 
 Config is loaded from configs/reward.yaml (and its preprocess_config).
 Run after scripts/preprocess.py with:
@@ -14,6 +15,9 @@ overrides output_dir; both default to the YAML values.
 """
 
 import argparse
+import hashlib
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -29,6 +33,25 @@ def _bool(text: str) -> bool:
     if text.lower() not in ("true", "false"):
         raise argparse.ArgumentTypeError(f"expected true or false, got {text!r}")
     return text.lower() == "true"
+
+
+def write_rewards_meta(out_dir: Path, reward_cfg: dict) -> None:
+    """
+    Write <out_dir>/rewards_meta.json: the settings of this build and the
+    SHA-256 of the rewards.csv just written (D35). The transition builder
+    (Spec S6) refuses a build whose hash no longer matches, or whose
+    compliance_reward is true.
+    """
+    t1 = reward_cfg['tier1']
+    meta = {
+        "tier1": {key: t1[key] for key in ("compliance_reward", "scoring", "enabled", "rules")},
+        "ages": {"older_adult": reward_cfg['ages']['older_adult']},          # R17 scope (D38)
+        "labs": reward_cfg['labs'],
+        "tier2": {"variants": reward_cfg['tier2']['variants']},
+        "rewards_sha256": hashlib.sha256((out_dir / "rewards.csv").read_bytes()).hexdigest(),
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    (out_dir / "rewards_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
 
 def parse_args() -> argparse.Namespace:
@@ -71,5 +94,7 @@ if __name__ == "__main__":
     out_dir.mkdir(parents=True, exist_ok=True)
     rewards.to_csv(out_dir / "rewards.csv", index=False)
     (out_dir / "rewards_summary.md").write_text(summary)
+    write_rewards_meta(out_dir, reward_cfg)
     print(summary)
-    print(f"Rewards saved to {out_dir / 'rewards.csv'} ({len(rewards)} rows)")
+    print(f"Rewards saved to {out_dir / 'rewards.csv'} ({len(rewards)} rows), "
+          f"settings to {out_dir / 'rewards_meta.json'}")

@@ -1,0 +1,14 @@
+# Offline transition dataset (Spec S6 v2)
+splits_dir: data/processed                          # <split>/<split>.csv
+feature_columns: data/processed/feature_columns.json
+rewards_dir: data/processed/rewards                 # D35: Option 2 build only
+output_dir: data/processed/transitions              # <split>.npz + transitions_meta.json
+preprocess_config: configs/preprocess.yaml          # status_levels, action columns, split.group_by
+splits: [train, val, test]
+tier2_variants: [main, run2, run3]                  # must exist as tier2_<variant> in rewards.csv
+rules: [R07, R11, R12, R13, R14, R15, R17]          # order of tier1_per_rule; must match the rule columns
+link_flags: [missing_data_flag, regimen_change_flag]   # D22
+s2_weight: 0.5
+fires_tol: 1.0e-6                                   # D34
+sum_tol: 1.0e-5                                     # float32 sums (check 6)
+dtype_state: float32

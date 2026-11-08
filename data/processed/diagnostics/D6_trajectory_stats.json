@@ -34,9 +34,7 @@
     "22": 1,
     "23": 1
   },
-  "horizon": 3,
-  "n_transitions_sliding_window": 22723,
-  "n_transitions_unique": 18629,
-  "thesis_replay_buffer": 30263,
-  "matches_thesis": false
+  "n_transitions": 29265,
+  "n_terminal": 10636,
+  "n_bootstrapped": 18629
 }
