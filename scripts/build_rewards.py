@@ -52,7 +52,7 @@ if __name__ == "__main__":
         reward_cfg['output_dir'] = str(args.out_dir)
 
     t1 = reward_cfg['tier1']
-    print(f"Settings: compliance_reward={t1['compliance_reward']} | weighting={t1['weighting']} | "
+    print(f"Settings: compliance_reward={t1['compliance_reward']} | scoring={t1['scoring']} | "
           f"a1c_high={reward_cfg['labs']['a1c_high']} | output_dir={reward_cfg['output_dir']}")
 
     # keep_default_na=False so "None" (lab not measured) stays a string, as in the EDA

@@ -1,4 +1,4 @@
-# Reward definition (Spec S5, rules S5c). Read by src/rewards; never by preprocessing.
+# Reward definition (Spec S5, rules S5c, scoring S5c-A). Read by src/rewards; never by preprocessing.
 input_path: data/processed/preprocessed_data.csv
 output_dir: data/processed/rewards          # rewards.csv + rewards_summary.md
 preprocess_config: configs/preprocess.yaml  # for kept_medications, drug_classes, diag_columns
@@ -9,6 +9,8 @@ labs:                                       # D25 lab states; 'None' never satis
   a1c_norm: ["Norm"]
   glucose_high: [">200", ">300"]            # ADA 2008 S38: random BG >=200 mg/dl
   glucose_norm: ["Norm"]
+ages:                                       # D38: raw 'age' bands (configs/preprocess.yaml categories.age)
+  older_adult: ["[60-70)", "[70-80)", "[80-90)", "[90-100)"]   # R17 scope. ADA "elderly" = >=65; nearest band edge is 60
 diag_groups:                                # groups from encoding.ICD9_GROUPS (D4)
   heart_failure: [HeartFailure]
   r11_conditions: [RenalFailure, COPD, Septicaemia]
@@ -18,7 +20,7 @@ linked_requires:                            # D17; used by the diagnostics only 
 
 tier1:
   compliance_reward: false                  # D26: false = Option 2 (main), true = Option 1 (ablation)
-  weighting: per_rule                       # D27: per_rule (1/n) | none (1)
+  scoring: per_rule                         # D27 revised: each rule scores once per visit (-1, 0, +1), shared among the drugs that caused it (D28)
   rules:                                    # rule -> drugs it is attributed to (D14)
     R07:  [insulin]
     R11:  [metformin]

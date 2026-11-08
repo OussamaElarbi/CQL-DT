@@ -59,7 +59,7 @@ from scipy.stats import chi2_contingency, norm
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
 
-from src.rewards.tier1 import GIVEN, RULE_KIND, RULE_SIGNS, _linked, lab_source, rule_state_conditions
+from src.rewards.tier1 import GIVEN, RULE_KIND, _linked, lab_source, rule_signs, rule_state_conditions
 
 # decision-rule thresholds (train_diagnostics_spec.md)
 COVERAGE_LEVELS = (0.95, 0.99)          # D1: K95, K99
@@ -467,7 +467,7 @@ def _fired_branches(rewards: pd.DataFrame, rule_cfg: dict) -> pd.DataFrame:
 
     Rules and drugs are read from the <rule>__<drug> columns (rules in
     column order, the - branch before the +); the branches are the non-zero
-    tier1.RULE_SIGNS of each rule, so a proscriptive rule has no + branch
+    tier1.rule_signs of each rule, so a proscriptive rule has no + branch
     under Option 2. The columns are float (weighted): only their sign is
     used. Penalty precedence (D28) means no visit fires both branches of a
     rule.
@@ -480,7 +480,7 @@ def _fired_branches(rewards: pd.DataFrame, rule_cfg: dict) -> pd.DataFrame:
     out = {}
     for rule, cols in rules.items():
         values = rewards[cols].to_numpy(dtype="float64")
-        for sign in sorted(RULE_SIGNS(rule, rule_cfg) - {0}):
+        for sign in sorted(rule_signs(rule, rule_cfg) - {0}):
             out[f"{rule}{'+' if sign > 0 else '-'}"] = (np.sign(values) == sign).any(axis=1)
     return pd.DataFrame(out, index=rewards.index)
 
@@ -1002,7 +1002,7 @@ def reward_summary_rows(r1: pd.DataFrame, r2: pd.DataFrame, r3: pd.DataFrame,
         return df.loc[(df["section"] == section) & (df["item"] == item), col].iloc[0]
 
     # R1
-    n = int(get(r1, "visit", "any rule != 0") / get(r1, "visit", "any rule != 0", "share"))
+    n = round(get(r1, "visit", "any rule != 0") / get(r1, "visit", "any rule != 0", "share"))
     r1_text = (f"any rule ≠ 0: {get(r1, 'visit', 'any rule != 0'):,} "
                f"({get(r1, 'visit', 'any rule != 0', 'share'):.1%} of {n:,}); "
                f"penalty {get(r1, 'visit', 'any penalty'):,}, reward {get(r1, 'visit', 'any reward'):,}, "

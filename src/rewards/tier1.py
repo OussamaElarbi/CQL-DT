@@ -1,11 +1,12 @@
 """
-Tier-1 reward: clinical-guideline rules scored per drug (Spec S5c, D14, D25-D33).
+Tier-1 reward: clinical-guideline rules scored per rule (Spec S5c, S5c-A; D14, D25-D38).
 
 Each rule is attributed to one or more drugs. A rule function returns one
 raw int8 column per drug, <rule>__<drug>, in {-1, 0, +1}. compute_tier1
-then applies penalty precedence (D28) and the per-drug weight (D27), so
-the output columns are float32 and Tier-1 stays exactly additive by drug
-and by rule.
+then scores each rule once per visit (D27) and shares that score among the
+drugs that caused it (D28). Rule totals are in {-1, 0, 1}; the output
+<rule>__<drug> columns are float32 shares, so Tier-1 stays exactly additive
+by drug and by rule.
 
 Notation, as in Spec S5c Part 0-1 (every term is at visit t; no rule uses
 t-1, so no rule depends on the S4 masking or on LINKED):
@@ -20,16 +21,23 @@ t-1, so no rule depends on the S4 masking or on LINKED):
   CONFLICT.
   HIGH and CONTROLLED are disjoint. An unmeasured lab ('None') never
   satisfies a condition (D18).
+- OLDER = `age` in `ages.older_adult` (D38).
 - Score kinds: V = violation (-1); C = compliance (+1 only when
   tier1.compliance_reward is true, D26); F = followed (+1, always).
   Anything else scores 0.
 - Rule kinds: prescriptive (R07: F and V), mixed (R15: F, V and C, D33),
   proscriptive (all others: V and C).
-- Penalty precedence (D28): if a drug of a rule scores -1 on a visit, the
-  +1 of every other drug of that rule on that visit becomes 0.
-- Weighting (D27): tier1.weighting 'per_rule' scales each drug of a rule
-  by 1 / (number of drugs in the rule), so every rule total lies in
-  [-1, 1]; 'none' keeps weight 1.
+- Rule scoring (D27, tier1.scoring 'per_rule'): each rule scores once per
+  visit, whatever its number of drugs. Rule total = -1 if any drug of the
+  rule is -1; otherwise +1 if any drug is +1; otherwise 0. R12 with both
+  TZDs given scores -1, not -2; in Option 1, R12 with neither TZD given
+  scores +1, not +2.
+- Sharing (D28): the rule total is written into the <rule>__<drug> columns,
+  shared equally among the drugs that caused it. Total -1: each of the k
+  violating drugs gets -1/k; total +1: each of the m drugs with a +1 gets
+  +1/m; every other drug gets 0. A drug the doctor did not give is never
+  blamed, and a +1 never survives on a visit where the rule has a -1
+  (penalty precedence).
 - Rules are additive across rules (D31): R07 and R15 can both score
   insulin on one visit.
 
@@ -50,13 +58,13 @@ from src.rewards.diagnoses import diag_group_flags
 GIVEN = ["Down", "Steady", "Up"]
 RULE_KIND = {"R07": "prescriptive", "R11": "proscriptive", "R12": "proscriptive",
              "R13": "proscriptive", "R14": "proscriptive", "R15": "mixed", "R17": "proscriptive"}
-WEIGHTINGS = ("per_rule", "none")
+SCORINGS = ("per_rule",)
 TZD_ONLY_RULES = ["R12", "R14"]          # drugs must be in drug_classes['thiazolidinediones']
 
 
-def RULE_SIGNS(rule: str, cfg: dict) -> set[int]:
+def rule_signs(rule: str, cfg: dict) -> set[int]:
     """
-    Raw signs a <rule>__<drug> column may take.
+    Signs a rule total (and so each of its <rule>__<drug> columns) may take.
 
     R07 (prescriptive) and R15 (mixed) have a +1 branch that does not
     depend on the switch: {-1, 0, 1}. A proscriptive rule scores +1 only on
@@ -65,13 +73,6 @@ def RULE_SIGNS(rule: str, cfg: dict) -> set[int]:
     if RULE_KIND[rule] in ("prescriptive", "mixed") or cfg['tier1']['compliance_reward']:
         return {-1, 0, 1}
     return {-1, 0}
-
-
-def rule_weight(rule: str, cfg: dict) -> float:
-    """w (D27): 1 / (number of drugs in the rule) for 'per_rule', 1 for 'none'."""
-    if cfg['tier1']['weighting'] == "per_rule":
-        return 1.0 / len(cfg['tier1']['rules'][rule])
-    return 1.0
 
 
 def _require(df, cols):
@@ -115,6 +116,12 @@ def _given(df: pd.DataFrame, drug: str) -> pd.Series:
     return _action(df, drug).isin(GIVEN)
 
 
+def _older(df: pd.DataFrame, cfg: dict) -> pd.Series:
+    """OLDER (D38): the raw 'age' band is in cfg['ages']['older_adult']."""
+    _require(df, ['age'])
+    return df['age'].astype(object).isin(cfg['ages']['older_adult'])
+
+
 def _diag(df, cfg, key):
     """Diagnosis-group flag for cfg['diag_groups'][key]."""
     return diag_group_flags(df, cfg['diag_columns'], cfg['diag_groups'][key])
@@ -147,11 +154,12 @@ def _lab_states(df: pd.DataFrame, cfg: dict) -> tuple[pd.Series, pd.Series, pd.S
 
 def lab_source(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
-    Which lab makes each visit HIGH (R07) or CONTROLLED (R17), for the summaries.
+    Which lab makes each visit HIGH (R07) or CONTROLLED and OLDER (R17), for the summaries.
 
     Each column is one of 'A1C only' (the A1C sets the state and glucose
     does not), 'glucose only', 'both agree', 'CONFLICT' (D25: the rule is
-    switched off) or '' (not eligible, no conflict).
+    switched off) or '' (not eligible, no conflict). R17 rows count OLDER
+    visits only (D38): a younger visit is '' under R17, CONFLICT included.
 
     Returns
     -------
@@ -160,14 +168,16 @@ def lab_source(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     labs = cfg['labs']
     high, controlled, conflict = _lab_states(df, cfg)
+    older = _older(df, cfg)
     a1c = {"R07": _lab(df, 'A1Cresult', labs['a1c_high']),
            "R17": _lab(df, 'A1Cresult', labs['a1c_norm'])}
     glu = {"R07": _lab(df, 'max_glu_serum', labs['glucose_high']),
            "R17": _lab(df, 'max_glu_serum', labs['glucose_norm'])}
     out = {}
-    for rule, state in (("R07", high), ("R17", controlled)):
+    for rule, state, conf in (("R07", high, conflict),
+                              ("R17", controlled & older, conflict & older)):
         out[rule] = pd.Series(np.select(
-            [state & a1c[rule] & glu[rule], state & a1c[rule], state & glu[rule], conflict],
+            [state & a1c[rule] & glu[rule], state & a1c[rule], state & glu[rule], conf],
             ["both agree", "A1C only", "glucose only", "CONFLICT"], default=""), index=df.index)
     return pd.DataFrame(out)
 
@@ -212,17 +222,24 @@ def r17(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     R17 (proscriptive, insulin and each secretagogue): no dose increase when glucose is controlled.
 
-    On CONTROLLED (D25), for insulin, glimepiride, glyburide, glipizide and
-    repaglinide: V (-1) when a(d) == 'Up', C when a(d) == 'No'. Down and
-    Steady score 0 under both options (D32): lowering or keeping a dose at
-    goal does not breach the hypoglycaemia caution.
+    On CONTROLLED and OLDER (D25, D38), for insulin, glimepiride, glyburide,
+    glipizide and repaglinide: V (-1) when a(d) == 'Up', C when
+    a(d) == 'No'. Down and Steady score 0 under both options (D32):
+    lowering or keeping a dose at goal does not breach the hypoglycaemia
+    caution. Younger visits score 0 under both options.
 
-    Source: ADA Standards 2008, S37: hypoglycaemia caution and insulin
-    titration in hospital.
+    Source: ADA Standards 2008, p. S37, section VII.C Older adults:
+    "Sulfonylureas, other insulin secretagogues, and insulin can cause
+    hypoglycemia... Drugs should be started at the lowest dose and titrated
+    up gradually until targets are reached or side effects develop." Age
+    threshold: ADA Standards 2007, p. S10, "the elderly (>=65 years of
+    age)"; the dataset has 10-year bands only, so [60-70) is the nearest
+    approximation (ages 60-64 are scored too).
     """
     _, controlled, _ = _lab_states(df, cfg)
-    return _scores("R17", cfg, lambda d: _score(controlled & _action(df, d).eq("Up"),
-                                                controlled & _action(df, d).eq("No"), cfg=cfg))
+    scope = controlled & _older(df, cfg)
+    return _scores("R17", cfg, lambda d: _score(scope & _action(df, d).eq("Up"),
+                                                scope & _action(df, d).eq("No"), cfg=cfg))
 
 
 def r11(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
@@ -327,7 +344,7 @@ def rule_state_conditions(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     For each rule, the condition under which it can score a visit (its eligible visits).
 
     A rule is non-zero only on these visits, for any action:
-    - R07: HIGH; R17: CONTROLLED (D25);
+    - R07: HIGH (D25); R17: CONTROLLED and OLDER (D25, D38);
     - R11: RCS; R12: is_first_visit == 1 (D30); R13, R14: HF;
     - R15: TZD_GIVEN. Unlike the others, this condition depends on the
       TZD action at the same visit, not on the state alone (D31; L18).
@@ -354,7 +371,7 @@ def rule_state_conditions(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     hf = _diag(df, cfg, 'heart_failure')
     return pd.DataFrame({
         "R07": high,
-        "R17": controlled,
+        "R17": controlled & _older(df, cfg),
         "R11": _diag(df, cfg, 'r11_conditions'),
         "R12": df['is_first_visit'].eq(1),
         "R13": hf,
@@ -365,16 +382,20 @@ def rule_state_conditions(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 def validate_tier1_config(cfg: dict) -> None:
     """
-    Raise ValueError if cfg['tier1'] is not a valid S5c config.
+    Raise ValueError if cfg['tier1'] is not a valid S5c / S5c-A config.
 
-    Checks: weighting in WEIGHTINGS; compliance_reward a bool; every
-    enabled rule listed in rules; every rule implemented; every drug in
-    kept_medications; R12 and R14 drugs thiazolidinediones; R15 exactly
-    [insulin].
+    Checks: no stale tier1.weighting key; scoring in SCORINGS;
+    compliance_reward a bool; every enabled rule listed in rules; every rule
+    implemented; every drug in kept_medications; R12 and R14 drugs
+    thiazolidinediones; R15 exactly [insulin]; if R17 is listed,
+    ages.older_adult a non-empty list of known age bands (cfg['age_bands'],
+    D38).
     """
     t1, kept = cfg['tier1'], cfg['kept_medications']
-    if t1.get('weighting') not in WEIGHTINGS:
-        raise ValueError(f"tier1.weighting must be one of {WEIGHTINGS}, got {t1.get('weighting')!r}")
+    if 'weighting' in t1:
+        raise ValueError("tier1.weighting was replaced by tier1.scoring (S5c-A)")
+    if t1.get('scoring') not in SCORINGS:
+        raise ValueError(f"tier1.scoring must be one of {SCORINGS}, got {t1.get('scoring')!r}")
     if not isinstance(t1.get('compliance_reward'), bool):
         raise ValueError(f"tier1.compliance_reward must be a bool, got {t1.get('compliance_reward')!r}")
     rules, enabled = t1['rules'], t1['enabled']
@@ -394,17 +415,54 @@ def validate_tier1_config(cfg: dict) -> None:
                 raise ValueError(f"{rule}: drugs not thiazolidinediones: {sorted(not_tzd)}")
     if "R15" in rules and list(rules["R15"]) != ["insulin"]:
         raise ValueError(f"R15 must be exactly [insulin], got {rules['R15']}")
+    if "R17" in rules:
+        bands = cfg.get('ages', {}).get('older_adult')
+        if not isinstance(bands, list) or not bands:
+            raise ValueError(f"ages.older_adult must be a non-empty list of age bands, got {bands!r}")
+        unknown = [b for b in bands if b not in cfg['age_bands']]
+        if unknown:
+            raise ValueError(f"ages.older_adult: unknown age bands {unknown}")
 
 
-def _apply_precedence(part: pd.DataFrame) -> pd.DataFrame:
-    """D28: on a visit where some drug of the rule scores -1, set the +1 of its other drugs to 0."""
-    violated = part.lt(0).any(axis=1).to_numpy()[:, None]
-    return part.mask(violated & part.gt(0).to_numpy(), 0).astype("int8")
+def rule_score(part: pd.DataFrame) -> tuple[pd.Series, pd.DataFrame]:
+    """
+    Score one rule once per visit (D27) and share the score among the drugs that caused it (D28).
+
+    Rule total = -1 if any drug of the rule is -1; otherwise +1 if any drug
+    is +1; otherwise 0. Shares: on a -1 visit, each of the k violating
+    drugs gets -1/k and every other drug 0; on a +1 visit, each of the m
+    drugs with a +1 gets +1/m and every other drug 0; otherwise all 0. The
+    shares of a visit sum to its total (up to float rounding). Example: R12 with both
+    TZDs given scores -1 (-0.5 each), not -2; in Option 1, R12 with
+    neither TZD given scores +1 (+0.5 each), not +2.
+
+    Parameters
+    ----------
+    part : pd.DataFrame
+        Raw int8 <rule>__<drug> columns of one rule (raw_scores).
+
+    Returns
+    -------
+    total : pd.Series
+        int8 rule total in {-1, 0, 1}, aligned with part.
+    shares : pd.DataFrame
+        float64 shares, same index and columns as part.
+    """
+    x = part.to_numpy()
+    neg, pos = x < 0, x > 0
+    k = neg.sum(axis=1, keepdims=True)               # number of violating drugs
+    m = pos.sum(axis=1, keepdims=True)               # number of drugs with +1
+    violated = k > 0
+    shares = np.where(violated, np.where(neg, -1.0 / np.maximum(k, 1), 0.0),
+                      np.where(pos, 1.0 / np.maximum(m, 1), 0.0))
+    total = np.where(violated[:, 0], -1, np.where(m[:, 0] > 0, 1, 0)).astype("int8")
+    return (pd.Series(total, index=part.index),
+            pd.DataFrame(shares, index=part.index, columns=part.columns))
 
 
 def raw_scores(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
-    Raw int8 <rule>__<drug> scores for every rule, after penalty precedence (D28), before weighting.
+    Raw int8 <rule>__<drug> scores for every rule, before rule scoring (D27) and sharing (D28).
 
     A rule not in cfg['tier1']['enabled'] scores 0. Assumes a validated cfg
     (validate_tier1_config).
@@ -415,7 +473,6 @@ def raw_scores(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         if rule in enabled:
             part = RULES[rule](df, cfg)
             part.index = df.index
-            part = _apply_precedence(part)
         else:
             part = pd.DataFrame(0, index=df.index, dtype="int8",
                                 columns=[f"{rule}__{d}" for d in rules[rule]])
@@ -427,16 +484,17 @@ def compute_tier1(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     Every Tier-1 rule column, rule totals, per-drug totals and the Tier-1 sum.
 
-    1. Raw scores per rule (rule functions, D26 switch included).
-    2. Penalty precedence within each rule (D28).
-    3. Weight w per rule (D27): 1 / (drugs in the rule) for 'per_rule',
-       1 for 'none'.
-    4. Columns:
-       - <rule>__<drug> = raw x w;
-       - <rule> = the sum over its drugs (in [-1, 1] with 'per_rule');
-       - tier1__<drug> for every cfg['kept_medications'] drug = the sum
-         over the rules attributed to that drug (0 if none);
-       - tier1 = the sum over rules = the sum over tier1__<drug>.
+    1. Raw int8 scores per rule (rule functions, D26 switch included).
+    2. Rule score (D27): each rule scores once per visit, in {-1, 0, 1}
+       (rule_score).
+    3. Shares (D28): the rule total split equally among the drugs that
+       caused it; <rule>__<drug> = that drug's share.
+    4. Sums:
+       - <rule> = the rule total (= the sum of its drug shares);
+       - tier1__<drug> for every cfg['kept_medications'] drug = the sum of
+         its shares over the rules attributed to it (0 if none);
+       - tier1 = the sum of the rule totals = the sum over tier1__<drug>
+         (integer-valued).
 
     A rule not in cfg['tier1']['enabled'] scores 0 with the same columns
     (ablations), so the column layout never changes.
@@ -466,11 +524,12 @@ def compute_tier1(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     validate_tier1_config(cfg)
     rules, kept = cfg['tier1']['rules'], cfg['kept_medications']
     raw = raw_scores(df, cfg)
-    scores = pd.DataFrame({f"{rule}__{d}": raw[f"{rule}__{d}"].astype("float64") * rule_weight(rule, cfg)
-                           for rule, drugs in rules.items() for d in drugs}, index=df.index)
-
-    totals = pd.DataFrame({rule: scores[[f"{rule}__{d}" for d in drugs]].sum(axis=1)
-                           for rule, drugs in rules.items()})
+    shares, totals = [], {}
+    for rule, drugs in rules.items():
+        totals[rule], part = rule_score(raw[[f"{rule}__{d}" for d in drugs]])
+        shares.append(part)
+    scores = pd.concat(shares, axis=1)
+    totals = pd.DataFrame(totals, index=df.index)
     by_drug = pd.DataFrame({
         f"tier1__{drug}": scores[[f"{rule}__{drug}" for rule, drugs in rules.items() if drug in drugs]]
         .sum(axis=1) for drug in kept})
