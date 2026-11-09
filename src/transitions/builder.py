@@ -1,5 +1,5 @@
 """
-Offline transition dataset for the factored-CQL run (Spec S6 v2).
+Offline transition dataset for the factored-CQL run (Spec S6 v2, Spec P7).
 
 One transition per visit (D19): a patient with T visits gives T - 1
 bootstrapped transitions (s_t -> s_{t+1}, done = 0) and one terminal
@@ -12,6 +12,11 @@ stored so training never recomputes them.
 Only the Option 2 reward build is read (D35): load_rewards refuses a build
 whose rewards_meta.json records compliance_reward: true, or whose hash no
 longer matches rewards.csv.
+
+Every path is resolved against PROJECT_ROOT, not the working directory
+(D39); the meta stores paths relative to the project root. The meta also
+stores the hash of every input and of every <split>.npz (D41), and
+load_transitions refuses any file that no longer matches.
 
 Config is loaded from configs/transitions.yaml (load_config), with the
 parsed preprocess.yaml attached under cfg['preprocess'].
@@ -31,6 +36,15 @@ import yaml
 
 from src.action_space import ACTION_COLS
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def project_path(path: str | Path) -> Path:
+    """Return path unchanged if absolute, else PROJECT_ROOT / path (D39)."""
+    path = Path(path)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
 META_NAME = "transitions_meta.json"
 REWARDS_META_NAME = "rewards_meta.json"
 RULE_COLUMN = re.compile(r"^R\d{2}$")          # rule totals in rewards.csv (R07, R11, ...)
@@ -42,41 +56,55 @@ FLOAT_KEYS_FIXED = ["state", "next_state", "tier1", "tier1_per_drug", "tier1_per
 def sha256_file(path: str | Path) -> str:
     """SHA-256 hex digest of a file, read in 1 MiB chunks."""
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
 def load_config(path: str | Path = "configs/transitions.yaml") -> dict:
-    """Parsed transitions.yaml with the parsed preprocess.yaml under cfg['preprocess']."""
-    with open(path) as f:
-        cfg = yaml.safe_load(f)
-    with open(cfg['preprocess_config']) as f:
-        cfg['preprocess'] = yaml.safe_load(f)
+    """
+    Parsed transitions.yaml with the parsed preprocess.yaml under cfg['preprocess'].
+
+    A relative path (the default included) is resolved against PROJECT_ROOT (D39).
+    """
+    with open(project_path(path)) as file:
+        cfg = yaml.safe_load(file)
+    with open(project_path(cfg['preprocess_config'])) as file:
+        cfg['preprocess'] = yaml.safe_load(file)
     return cfg
 
 
-def _split_path(split: str, cfg: dict) -> Path:
-    return Path(cfg['splits_dir']) / split / f"{split}.csv"
+def _relative_split_path(split_name: str, cfg: dict) -> Path:
+    """Split file as configured (relative to the project root); stored in the meta."""
+    return Path(cfg['splits_dir']) / split_name / f"{split_name}.csv"
 
 
-def _rewards_path(cfg: dict) -> Path:
+def _relative_rewards_path(cfg: dict) -> Path:
+    """rewards.csv as configured (relative to the project root); stored in the meta."""
     return Path(cfg['rewards_dir']) / "rewards.csv"
 
 
+def _split_path(split_name: str, cfg: dict) -> Path:
+    return project_path(_relative_split_path(split_name, cfg))
+
+
+def _rewards_path(cfg: dict) -> Path:
+    return project_path(_relative_rewards_path(cfg))
+
+
 def _drugs() -> list[str]:
-    return [col.removeprefix("action_") for col in ACTION_COLS]
+    return [action_column.removeprefix("action_") for action_column in ACTION_COLS]
 
 
 def _float_keys(cfg: dict) -> list[str]:
-    return FLOAT_KEYS_FIXED + [f"tier2_{v}" for v in cfg['tier2_variants']]
+    return FLOAT_KEYS_FIXED + [f"tier2_{variant}" for variant in cfg['tier2_variants']]
 
 
 def _sorted(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """Rows in chronological order within each patient: (group_by, encounter_id)."""
-    group = cfg['preprocess']['split']['group_by']
-    return df.sort_values([group, "encounter_id"], kind="stable", ignore_index=True)
+    patient_column = cfg['preprocess']['split']['group_by']
+    return df.sort_values([patient_column, "encounter_id"], kind="stable", ignore_index=True)
 
 
 # ---------------------------------------------------------------- loading
@@ -107,20 +135,20 @@ def load_rewards(cfg: dict) -> tuple[pd.DataFrame, dict]:
         tier1.compliance_reward = false.
     """
     rewards_path = _rewards_path(cfg)
-    meta_path = Path(cfg['rewards_dir']) / REWARDS_META_NAME
+    meta_path = project_path(cfg['rewards_dir']) / REWARDS_META_NAME
     if not meta_path.exists():
         raise FileNotFoundError(f"{meta_path} is missing: re-run python -m scripts.build_rewards (D35).")
     meta = json.loads(meta_path.read_text())
 
-    actual = sha256_file(rewards_path)
-    if meta.get('rewards_sha256') != actual:
+    actual_sha256 = sha256_file(rewards_path)
+    if meta.get('rewards_sha256') != actual_sha256:
         raise ValueError(f"Stale reward build: {meta_path} records sha256 {meta.get('rewards_sha256')}, "
-                         f"{rewards_path} has {actual}. Re-run python -m scripts.build_rewards.")
+                         f"{rewards_path} has {actual_sha256}. Re-run python -m scripts.build_rewards.")
 
-    compliance = meta.get('tier1', {}).get('compliance_reward')
-    if compliance is not False:
+    compliance_reward = meta.get('tier1', {}).get('compliance_reward')
+    if compliance_reward is not False:
         raise ValueError(f"S6 uses Option 2 rewards only (D35): {meta_path} records "
-                         f"tier1.compliance_reward = {compliance!r}.")
+                         f"tier1.compliance_reward = {compliance_reward!r}.")
 
     return pd.read_csv(rewards_path), meta
 
@@ -163,10 +191,11 @@ def load_split(split: str, rewards: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         raise ValueError(f"{split}: the reward join changed the row count ({len(df)} -> {len(merged)}); "
                          "duplicate encounter_id in rewards.csv?")
 
-    differ = merged['patient_nbr'] != merged['patient_nbr_rewards']
-    if differ.any():
+    patient_differs = merged['patient_nbr'] != merged['patient_nbr_rewards']
+    if patient_differs.any():
+        first_encounter = merged.loc[patient_differs, 'encounter_id'].iloc[0]
         raise ValueError(f"{split}: patient_nbr differs between the split and rewards.csv on "
-                         f"{int(differ.sum())} visits (e.g. encounter_id {merged.loc[differ, 'encounter_id'].iloc[0]}).")
+                         f"{int(patient_differs.sum())} visits (e.g. encounter_id {first_encounter}).")
 
     return _sorted(merged.drop(columns="patient_nbr_rewards"), cfg)
 
@@ -175,46 +204,45 @@ def load_split(split: str, rewards: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 def _validate_inputs(df: pd.DataFrame, feature_cols: dict, cfg: dict) -> None:
     """Raise ValueError on any input problem listed in build_transitions."""
-    pcfg = cfg['preprocess']
-    configured = list(pcfg['action_space']['sub_actions'])
-    if not (feature_cols['action_columns'] == configured == ACTION_COLS):
+    configured_actions = list(cfg['preprocess']['action_space']['sub_actions'])
+    if not (feature_cols['action_columns'] == configured_actions == ACTION_COLS):
         raise ValueError(f"Action columns disagree: feature_columns.json {feature_cols['action_columns']}, "
-                         f"preprocess.yaml {configured}, ACTION_COLS {ACTION_COLS}.")
+                         f"preprocess.yaml {configured_actions}, ACTION_COLS {ACTION_COLS}.")
 
-    state_cols = feature_cols['state_columns']
-    missing = [c for c in state_cols if c not in df.columns]
+    state_columns = feature_cols['state_columns']
+    missing = [column for column in state_columns if column not in df.columns]
     if missing:
         raise ValueError(f"State columns missing from the split: {missing}")
-    non_numeric = [c for c in state_cols if not pd.api.types.is_numeric_dtype(df[c])]
+    non_numeric = [column for column in state_columns if not pd.api.types.is_numeric_dtype(df[column])]
     if non_numeric:
         raise ValueError(f"Non-numeric state columns: {non_numeric}")
-    with_nan = [c for c in state_cols if df[c].isna().any()]
+    with_nan = [column for column in state_columns if df[column].isna().any()]
     if with_nan:
         raise ValueError(f"State columns with NaN: {with_nan}")
 
-    rule_cols = sorted(c for c in df.columns if RULE_COLUMN.match(c))
-    if sorted(cfg['rules']) != rule_cols:
+    rule_columns = sorted(column for column in df.columns if RULE_COLUMN.match(column))
+    if sorted(cfg['rules']) != rule_columns:
         raise ValueError(f"Configured rules {cfg['rules']} do not match the rule columns in "
-                         f"rewards.csv {rule_cols}.")
+                         f"rewards.csv {rule_columns}.")
 
-    required = (ACTION_COLS + cfg['link_flags'] + ["tier1"] + [f"tier1__{d}" for d in _drugs()]
-                + [f"tier2_{v}" for v in cfg['tier2_variants']])
-    missing = [c for c in required if c not in df.columns]
+    required = (ACTION_COLS + cfg['link_flags'] + ["tier1"] + [f"tier1__{drug}" for drug in _drugs()]
+                + [f"tier2_{variant}" for variant in cfg['tier2_variants']])
+    missing = [column for column in required if column not in df.columns]
     if missing:
         raise ValueError(f"Columns missing from the split or rewards.csv: {missing}")
 
 
 def _encode_actions(df: pd.DataFrame, levels: list[str]) -> np.ndarray:
     """[N, 8] int8 level indices (D20); raises ValueError on a label outside levels."""
-    index = {level: i for i, level in enumerate(levels)}
-    codes = np.empty((len(df), len(ACTION_COLS)), dtype=np.int8)
-    for j, col in enumerate(ACTION_COLS):
-        c = df[col].astype(object).map(index)
-        if c.isna().any():
-            bad = sorted(map(str, df.loc[c.isna(), col].unique()))
-            raise ValueError(f"{col} has labels outside status_levels {levels}: {bad}")
-        codes[:, j] = c.to_numpy()
-    return codes
+    level_to_index = {level: position for position, level in enumerate(levels)}
+    action_indices = np.empty((len(df), len(ACTION_COLS)), dtype=np.int8)
+    for drug_position, action_column in enumerate(ACTION_COLS):
+        encoded = df[action_column].astype(object).map(level_to_index)
+        if encoded.isna().any():
+            unknown_labels = sorted(map(str, df.loc[encoded.isna(), action_column].unique()))
+            raise ValueError(f"{action_column} has labels outside status_levels {levels}: {unknown_labels}")
+        action_indices[:, drug_position] = encoded.to_numpy()
+    return action_indices
 
 
 def build_transitions(df: pd.DataFrame, feature_cols: dict, cfg: dict) -> dict[str, np.ndarray]:
@@ -236,9 +264,10 @@ def build_transitions(df: pd.DataFrame, feature_cols: dict, cfg: dict) -> dict[s
     Returns
     -------
     dict[str, np.ndarray]
-        encounter_id, patient_nbr [N] int64; episode_id [N] int32; t [N]
-        int16; state, next_state [N, S] float32; action [N, 8] int8;
-        done [N] uint8; tier1 [N] float32; tier1_per_drug [N, 8] float32
+        encounter_id, patient_nbr [N] int64; episode_id [N] int32;
+        visit_index [N] int16 (0 for the first visit of each patient);
+        state, next_state [N, S] float32; action [N, 8] int8; done [N]
+        uint8; tier1 [N] float32; tier1_per_drug [N, 8] float32
         (ACTION_COLS order); tier1_per_rule [N, R] float32 (cfg['rules']
         order); tier1_fires [N] uint8 (D34); tier2_<variant> [N] float32;
         link_flag_next [N] uint8, weight_s2 [N] float32, done_s3 [N]
@@ -254,51 +283,51 @@ def build_transitions(df: pd.DataFrame, feature_cols: dict, cfg: dict) -> dict[s
     """
     _validate_inputs(df, feature_cols, cfg)
     df = _sorted(df, cfg)
-    group = cfg['preprocess']['split']['group_by']
-    n = len(df)
+    patient_column = cfg['preprocess']['split']['group_by']
+    n_rows = len(df)
 
-    patient = df[group].to_numpy()
-    starts = np.r_[True, patient[1:] != patient[:-1]]          # first visit of each patient
-    done = np.r_[patient[1:] != patient[:-1], True]            # last visit of each patient
-    episode_id = np.cumsum(starts) - 1
-    t = np.arange(n) - np.flatnonzero(starts)[episode_id]
+    patient_ids = df[patient_column].to_numpy()
+    is_first_visit_row = np.r_[True, patient_ids[1:] != patient_ids[:-1]]
+    is_last_visit_row = np.r_[patient_ids[1:] != patient_ids[:-1], True]
+    episode_id = np.cumsum(is_first_visit_row) - 1
+    visit_index = np.arange(n_rows) - np.flatnonzero(is_first_visit_row)[episode_id]
 
     state = df[feature_cols['state_columns']].to_numpy(dtype=cfg['dtype_state'])
     next_state = np.zeros_like(state)
     next_state[:-1] = state[1:]
-    next_state[done] = 0.0
+    next_state[is_last_visit_row] = 0.0
 
     tier1 = df['tier1'].to_numpy(np.float32)
-    flagged = df[cfg['link_flags']].to_numpy().astype(bool).any(axis=1)
-    link_next = np.zeros(n, dtype=bool)
-    link_next[:-1] = flagged[1:]
-    link_next[done] = False
+    visit_is_flagged = df[cfg['link_flags']].to_numpy().astype(bool).any(axis=1)
+    next_visit_is_flagged = np.zeros(n_rows, dtype=bool)
+    next_visit_is_flagged[:-1] = visit_is_flagged[1:]
+    next_visit_is_flagged[is_last_visit_row] = False
 
     data = {
         "encounter_id": df['encounter_id'].to_numpy(np.int64),
         "patient_nbr": df['patient_nbr'].to_numpy(np.int64),
         "episode_id": episode_id.astype(np.int32),
-        "t": t.astype(np.int16),
+        "visit_index": visit_index.astype(np.int16),
         "state": state,
         "action": _encode_actions(df, cfg['preprocess']['action_space']['status_levels']),
         "next_state": next_state,
-        "done": done.astype(np.uint8),
+        "done": is_last_visit_row.astype(np.uint8),
         "tier1": tier1,
-        "tier1_per_drug": df[[f"tier1__{d}" for d in _drugs()]].to_numpy(np.float32),
+        "tier1_per_drug": df[[f"tier1__{drug}" for drug in _drugs()]].to_numpy(np.float32),
         "tier1_per_rule": df[cfg['rules']].to_numpy(np.float32),
         "tier1_fires": (np.abs(tier1) > cfg['fires_tol']).astype(np.uint8),
-        **{f"tier2_{v}": df[f"tier2_{v}"].to_numpy(np.float32) for v in cfg['tier2_variants']},
-        "link_flag_next": link_next.astype(np.uint8),
-        "weight_s2": np.where(link_next, cfg['s2_weight'], 1.0).astype(np.float32),
-        "done_s3": (done | link_next).astype(np.uint8),
+        **{f"tier2_{variant}": df[f"tier2_{variant}"].to_numpy(np.float32) for variant in cfg['tier2_variants']},
+        "link_flag_next": next_visit_is_flagged.astype(np.uint8),
+        "weight_s2": np.where(next_visit_is_flagged, cfg['s2_weight'], 1.0).astype(np.float32),
+        "done_s3": (is_last_visit_row | next_visit_is_flagged).astype(np.uint8),
     }
     return data
 
 
 # ---------------------------------------------------------------- checks
 
-def _check(ok, number: int, message: str) -> None:
-    if not ok:
+def _check(passed, number: int, message: str) -> None:
+    if not passed:
         raise AssertionError(f"check {number}: {message}")
 
 
@@ -315,66 +344,68 @@ def check_transitions(data: dict[str, np.ndarray], df: pd.DataFrame, cfg: dict) 
         On the first failed check, naming its number.
     """
     df = _sorted(df, cfg)
-    group = cfg['preprocess']['split']['group_by']
-    levels = cfg['preprocess']['action_space']['status_levels']
+    patient_column = cfg['preprocess']['split']['group_by']
+    action_levels = cfg['preprocess']['action_space']['status_levels']
     done = data['done'].astype(bool)
-    ep, t = data['episode_id'], data['t']
-    n = len(df)
+    episode_ids, visit_index = data['episode_id'], data['visit_index']
+    n_rows = len(df)
 
     # 1. sizes and row alignment
-    _check(len(done) == n, 1, f"N = {len(done)}, split has {n} visits")
-    _check(int(done.sum()) == df[group].nunique(), 1,
-           f"done.sum() = {int(done.sum())}, split has {df[group].nunique()} patients")
+    n_patients = df[patient_column].nunique()
+    _check(len(done) == n_rows, 1, f"N = {len(done)}, split has {n_rows} visits")
+    _check(int(done.sum()) == n_patients, 1, f"done.sum() = {int(done.sum())}, split has {n_patients} patients")
     _check(np.array_equal(data['encounter_id'], df['encounter_id'].to_numpy()), 1,
            "encounter_id order differs from the sorted split")
-    _check(np.array_equal(data['patient_nbr'], df[group].to_numpy()), 1,
+    _check(np.array_equal(data['patient_nbr'], df[patient_column].to_numpy()), 1,
            "patient_nbr order differs from the sorted split")
 
-    # 2. t = 0..T-1 per episode, done only at t = T-1
-    _check(np.all(np.diff(ep) >= 0) and ep[0] == 0 and np.all(np.diff(ep) <= 1), 2,
+    # 2. visit_index = 0..T-1 per episode, done only at visit_index = T-1
+    _check(np.all(np.diff(episode_ids) >= 0) and episode_ids[0] == 0 and np.all(np.diff(episode_ids) <= 1), 2,
            "episode_id is not 0..n_patients-1 in row order")
-    patient = df[group].to_numpy()
-    _check(pd.Series(ep).groupby(patient).nunique().eq(1).all()
-           and pd.Series(patient).groupby(ep).nunique().eq(1).all(), 2,
+    patient_ids = df[patient_column].to_numpy()
+    _check(pd.Series(episode_ids).groupby(patient_ids).nunique().eq(1).all()
+           and pd.Series(patient_ids).groupby(episode_ids).nunique().eq(1).all(), 2,
            "episodes and patients are not one-to-one")
-    by_ep = pd.Series(t).groupby(ep)
-    _check(np.array_equal(t, by_ep.cumcount().to_numpy()), 2, "t is not 0..T-1 within an episode")
-    last = (t == by_ep.transform("size").to_numpy() - 1)
-    _check(np.array_equal(done, last), 2, "done is not 1 exactly at t = T-1")
+    visits_by_episode = pd.Series(visit_index).groupby(episode_ids)
+    _check(np.array_equal(visit_index, visits_by_episode.cumcount().to_numpy()), 2,
+           "visit_index is not 0..T-1 within an episode")
+    is_last_visit = visit_index == visits_by_episode.transform("size").to_numpy() - 1
+    _check(np.array_equal(done, is_last_visit), 2, "done is not 1 exactly at visit_index = T-1")
 
     # 3. bootstrapped rows point at the next row of the same episode
-    idx = np.flatnonzero(~done)
-    _check(np.all(idx + 1 < n), 3, "a done = 0 row has no next row")
-    _check(np.array_equal(data['next_state'][idx], data['state'][idx + 1]), 3,
+    bootstrapped_rows = np.flatnonzero(~done)
+    _check(np.all(bootstrapped_rows + 1 < n_rows), 3, "a done = 0 row has no next row")
+    _check(np.array_equal(data['next_state'][bootstrapped_rows], data['state'][bootstrapped_rows + 1]), 3,
            "next_state[i] != state[i+1] on a done = 0 row")
-    _check(np.array_equal(ep[idx], ep[idx + 1]), 3, "episode_id[i] != episode_id[i+1] on a done = 0 row")
+    _check(np.array_equal(episode_ids[bootstrapped_rows], episode_ids[bootstrapped_rows + 1]), 3,
+           "episode_id[i] != episode_id[i+1] on a done = 0 row")
 
     # 4. terminal next_state is zero
     _check(not data['next_state'][done].any(), 4, "next_state is non-zero on a done = 1 row")
 
     # 5. action range and exact decoding
     action = data['action']
-    _check(action.shape == (n, len(ACTION_COLS)) and action.min() >= 0 and action.max() < len(levels), 5,
-           f"action outside 0..{len(levels) - 1} or wrong shape {action.shape}")
-    decoded = np.asarray(levels, dtype=object)[action]
+    _check(action.shape == (n_rows, len(ACTION_COLS)) and action.min() >= 0 and action.max() < len(action_levels),
+           5, f"action outside 0..{len(action_levels) - 1} or wrong shape {action.shape}")
+    decoded = np.asarray(action_levels, dtype=object)[action]
     _check(np.array_equal(decoded, df[ACTION_COLS].astype(str).to_numpy(dtype=object)), 5,
            "decoded action differs from the action_* labels")
 
     # 6. Tier-1 sums
-    tol = cfg['sum_tol']
+    sum_tolerance = cfg['sum_tol']
     tier1 = data['tier1'].astype(np.float64)
-    _check(np.allclose(tier1, df['tier1'].to_numpy(np.float64), rtol=0, atol=tol), 6,
+    _check(np.allclose(tier1, df['tier1'].to_numpy(np.float64), rtol=0, atol=sum_tolerance), 6,
            "tier1 differs from rewards.csv")
-    _check(np.allclose(tier1, data['tier1_per_drug'].sum(axis=1, dtype=np.float64), rtol=0, atol=tol), 6,
-           "tier1 != tier1_per_drug.sum(1)")
-    _check(np.allclose(tier1, data['tier1_per_rule'].sum(axis=1, dtype=np.float64), rtol=0, atol=tol), 6,
-           "tier1 != tier1_per_rule.sum(1)")
+    _check(np.allclose(tier1, data['tier1_per_drug'].sum(axis=1, dtype=np.float64), rtol=0, atol=sum_tolerance),
+           6, "tier1 != tier1_per_drug.sum(1)")
+    _check(np.allclose(tier1, data['tier1_per_rule'].sum(axis=1, dtype=np.float64), rtol=0, atol=sum_tolerance),
+           6, "tier1 != tier1_per_rule.sum(1)")
 
     # 7. link flag of the next visit
-    flagged = df[cfg['link_flags']].to_numpy().astype(bool).any(axis=1)
-    expected = np.zeros(n, dtype=bool)
-    expected[idx] = flagged[idx + 1]
-    _check(np.array_equal(data['link_flag_next'].astype(bool), expected), 7,
+    visit_is_flagged = df[cfg['link_flags']].to_numpy().astype(bool).any(axis=1)
+    expected_link_flag = np.zeros(n_rows, dtype=bool)
+    expected_link_flag[bootstrapped_rows] = visit_is_flagged[bootstrapped_rows + 1]
+    _check(np.array_equal(data['link_flag_next'].astype(bool), expected_link_flag), 7,
            "link_flag_next differs from the next visit's link flags (or is set on a done = 1 row)")
 
     # 8. sensitivity fields
@@ -391,9 +422,9 @@ def check_transitions(data: dict[str, np.ndarray], df: pd.DataFrame, cfg: dict) 
            "tier1_fires != (|tier1| > fires_tol)")
 
     # 11. Tier-2 range
-    for v in cfg['tier2_variants']:
-        x = data[f"tier2_{v}"]
-        _check(np.all((x >= -1) & (x <= 1)), 11, f"tier2_{v} outside [-1, 1]")
+    for variant in cfg['tier2_variants']:
+        tier2_values = data[f"tier2_{variant}"]
+        _check(np.all((tier2_values >= -1) & (tier2_values <= 1)), 11, f"tier2_{variant} outside [-1, 1]")
 
 
 # ---------------------------------------------------------------- saving and loading
@@ -414,17 +445,22 @@ def split_summary(data: dict[str, np.ndarray]) -> dict:
 
 def save_transitions(data: dict[str, np.ndarray], name: str, cfg: dict) -> Path:
     """Write <output_dir>/<name>.npz (compressed) and return its path."""
-    out_dir = Path(cfg['output_dir'])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{name}.npz"
+    output_dir = project_path(cfg['output_dir'])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / f"{name}.npz"
     np.savez_compressed(path, **data)
     return path
 
 
 def input_paths(cfg: dict) -> list[Path]:
-    """Every input whose hash is recorded: the split CSVs, rewards.csv, feature_columns.json."""
-    return ([_split_path(s, cfg) for s in cfg['splits']]
-            + [_rewards_path(cfg), Path(cfg['feature_columns'])])
+    """
+    Every input whose hash is recorded: the split CSVs, rewards.csv, feature_columns.json.
+
+    The paths are as configured (relative to the project root, D39); resolve
+    them with project_path before opening.
+    """
+    return ([_relative_split_path(split_name, cfg) for split_name in cfg['splits']]
+            + [_relative_rewards_path(cfg), Path(cfg['feature_columns'])])
 
 
 def save_meta(summaries: dict[str, dict], feature_cols: dict, rewards_meta: dict, cfg: dict) -> Path:
@@ -432,9 +468,12 @@ def save_meta(summaries: dict[str, dict], feature_cols: dict, rewards_meta: dict
     Write <output_dir>/transitions_meta.json; call after every <split>.npz is written.
 
     Records the column and level orders, the reward settings (rewards_meta
-    copied verbatim, D35), the per-split counts (split_summary) and the
-    SHA-256 of every input (input_paths), which load_transitions verifies.
+    copied verbatim, D35), the per-split counts (split_summary), the
+    SHA-256 of every input (input_paths, stored relative to the project
+    root, D39) and the SHA-256 of every <split>.npz (D41). load_transitions
+    verifies both sets of hashes.
     """
+    output_dir = project_path(cfg['output_dir'])
     meta = {
         "spec": "S6 v2",
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -445,31 +484,47 @@ def save_meta(summaries: dict[str, dict], feature_cols: dict, rewards_meta: dict
         "tier2_variants": cfg['tier2_variants'],
         "rewards_meta": rewards_meta,
         "splits": summaries,
-        "input_sha256": {str(p): sha256_file(p) for p in input_paths(cfg)},
+        "input_sha256": {str(path): sha256_file(project_path(path)) for path in input_paths(cfg)},
+        "transitions_sha256": {split_name: sha256_file(output_dir / f"{split_name}.npz")
+                               for split_name in summaries},
     }
-    path = Path(cfg['output_dir']) / META_NAME
-    path.write_text(json.dumps(meta, indent=2) + "\n")
-    return path
+    meta_path = output_dir / META_NAME
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    return meta_path
 
 
 def load_transitions(name: str, cfg: dict) -> dict[str, np.ndarray]:
     """
-    Load <output_dir>/<name>.npz, refusing stale transitions.
+    Load <output_dir>/<name>.npz, refusing stale transitions (D41).
+
+    Works from any working directory: paths resolve against PROJECT_ROOT (D39).
 
     Raises
     ------
     FileNotFoundError
         If transitions_meta.json or the .npz is missing.
     ValueError
-        If any input hash recorded in the meta no longer matches the file
-        (or the file is gone): rebuild with python -m scripts.build_transitions.
+        If any input hash recorded in the meta no longer matches its file
+        (or the file is gone), or <name>.npz no longer matches its recorded
+        hash: rebuild with python -m scripts.build_transitions.
+    KeyError
+        If the meta records no hash for <name>.npz.
     """
-    out_dir = Path(cfg['output_dir'])
-    meta = json.loads((out_dir / META_NAME).read_text())
-    stale = [p for p, digest in meta['input_sha256'].items()
-             if not Path(p).exists() or sha256_file(p) != digest]
+    output_dir = project_path(cfg['output_dir'])
+    meta = json.loads((output_dir / META_NAME).read_text())
+    stale = [path for path, digest in meta['input_sha256'].items()
+             if not project_path(path).exists() or sha256_file(project_path(path)) != digest]
     if stale:
         raise ValueError(f"Stale transitions: inputs changed since the build: {stale}. "
                          "Re-run python -m scripts.build_transitions.")
-    with np.load(out_dir / f"{name}.npz", allow_pickle=False) as npz:
+
+    if name not in meta['transitions_sha256']:
+        raise KeyError(f"{META_NAME} records no hash for {name}.npz; "
+                       f"recorded: {sorted(meta['transitions_sha256'])}.")
+    npz_path = output_dir / f"{name}.npz"
+    if sha256_file(npz_path) != meta['transitions_sha256'][name]:
+        raise ValueError(f"{name}.npz changed since transitions_meta.json was written: "
+                         "rebuild with python -m scripts.build_transitions")
+
+    with np.load(npz_path, allow_pickle=False) as npz:
         return {key: npz[key] for key in npz.files}

@@ -121,7 +121,8 @@ def _flow_row(step, previous, df):
             'patients_remaining': df['patient_nbr'].nunique()}
 
 
-# IDs, readmitted and the aux columns (change, is_first_visit) are kept on purpose: the transition builder and rewards need them; state_columns excludes them from the network input.
+# IDs, readmitted and the aux columns (change, is_first_visit) are kept on purpose: the transition
+# builder and rewards need them; state_columns excludes them from the network input.
 def export_splits(splits, config):
     """
     Write each split to <processed_dir>/<name>/<name>.csv.

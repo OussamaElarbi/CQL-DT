@@ -1,6 +1,6 @@
 {
   "spec": "S6 v2",
-  "created_utc": "2026-11-08T06:42:58+00:00",
+  "created_utc": "2026-11-09T15:49:49+00:00",
   "state_columns": [
     "race__Caucasian",
     "race__AfricanAmerican",
@@ -262,10 +262,11 @@
           ">30": 0,
           "<30": -2
         }
-      }
+      },
+      "scale": "max_abs"
     },
     "rewards_sha256": "10962f76a7f1d64d0baba374cc65d78fac10276d5a9bec447a35b44438323984",
-    "created_utc": "2026-11-08T06:42:57+00:00"
+    "created_utc": "2026-11-09T15:49:48+00:00"
   },
   "splits": {
     "train": {
@@ -302,5 +303,10 @@
     "data/processed/test/test.csv": "4aad86b126a35ddd73129940bb0fe8064e52f5aa13c61956d0b46f15a9d3083e",
     "data/processed/rewards/rewards.csv": "10962f76a7f1d64d0baba374cc65d78fac10276d5a9bec447a35b44438323984",
     "data/processed/feature_columns.json": "600c2a017b5926c1630c7770b6ef9fa1f2159173694b6e96cf8f0ce12623dd27"
+  },
+  "transitions_sha256": {
+    "train": "ffd2f517e9483e3e628b444a2f9bbb819866290705346b9bfb54b31544a3a050",
+    "val": "56941916ac74e099dfc2899bf1356f046a584d220225d09547e679c535ed3d03",
+    "test": "14a9c92c152d79beb07c9e019f391c29f5c7b372ec1acafae120942a31a9ed64"
   }
 }

@@ -40,14 +40,14 @@ def write_rewards_meta(out_dir: Path, reward_cfg: dict) -> None:
     Write <out_dir>/rewards_meta.json: the settings of this build and the
     SHA-256 of the rewards.csv just written (D35). The transition builder
     (Spec S6) refuses a build whose hash no longer matches, or whose
-    compliance_reward is true.
+    compliance_reward is true. tier2.scale records how Tier-2 is scaled (D40).
     """
-    t1 = reward_cfg['tier1']
+    tier1_config = reward_cfg['tier1']
     meta = {
-        "tier1": {key: t1[key] for key in ("compliance_reward", "scoring", "enabled", "rules")},
+        "tier1": {key: tier1_config[key] for key in ("compliance_reward", "scoring", "enabled", "rules")},
         "ages": {"older_adult": reward_cfg['ages']['older_adult']},          # R17 scope (D38)
         "labs": reward_cfg['labs'],
-        "tier2": {"variants": reward_cfg['tier2']['variants']},
+        "tier2": {"variants": reward_cfg['tier2']['variants'], "scale": reward_cfg['tier2']['scale']},
         "rewards_sha256": hashlib.sha256((out_dir / "rewards.csv").read_bytes()).hexdigest(),
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }

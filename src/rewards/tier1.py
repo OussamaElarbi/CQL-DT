@@ -22,11 +22,12 @@ t-1, so no rule depends on the S4 masking or on LINKED):
   HIGH and CONTROLLED are disjoint. An unmeasured lab ('None') never
   satisfies a condition (D18).
 - OLDER = `age` in `ages.older_adult` (D38).
-- Score kinds: V = violation (-1); C = compliance (+1 only when
-  tier1.compliance_reward is true, D26); F = followed (+1, always).
+- Score kinds: Violation (−1); Compliance (+1 only when
+  tier1.compliance_reward is true, D26); Followed (+1, always).
   Anything else scores 0.
-- Rule kinds: prescriptive (R07: F and V), mixed (R15: F, V and C, D33),
-  proscriptive (all others: V and C).
+- Rule kinds: prescriptive (R07: Followed and Violation), mixed (R15:
+  Followed, Violation and Compliance, D33), proscriptive (all others:
+  Violation and Compliance).
 - Rule scoring (D27, tier1.scoring 'per_rule'): each rule scores once per
   visit, whatever its number of drugs. Rule total = -1 if any drug of the
   rule is -1; otherwise +1 if any drug is +1; otherwise 0. R12 with both
@@ -205,7 +206,7 @@ def r07(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     R07 (prescriptive, insulin): insulin when glucose is poorly controlled.
 
-    On HIGH (D25): F (+1) when a(insulin) in GIVEN, V (-1) when
+    On HIGH (D25): Followed (+1) when a(insulin) in GIVEN, Violation (−1) when
     a(insulin) == 'No'. The +1 does not depend on compliance_reward (D26).
     HIGH uses labs.a1c_high, default [>7, >8]: above the A1C goal (D29).
 
@@ -213,9 +214,9 @@ def r07(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     hyperglycemia in most cases. (E)"; A1C goal <7%, 2008 S19.
     """
     high, _, _ = _lab_states(df, cfg)
-    no_compliance = pd.Series(False, index=df.index)            # prescriptive: no C branch
-    return _scores("R07", cfg, lambda d: _score(high & _action(df, d).eq("No"), no_compliance,
-                                                high & _given(df, d), cfg=cfg))
+    no_compliance = pd.Series(False, index=df.index)            # prescriptive: no Compliance branch
+    return _scores("R07", cfg, lambda drug: _score(high & _action(df, drug).eq("No"), no_compliance,
+                                                   high & _given(df, drug), cfg=cfg))
 
 
 def r17(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
@@ -223,7 +224,7 @@ def r17(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     R17 (proscriptive, insulin and each secretagogue): no dose increase when glucose is controlled.
 
     On CONTROLLED and OLDER (D25, D38), for insulin, glimepiride, glyburide,
-    glipizide and repaglinide: V (-1) when a(d) == 'Up', C when
+    glipizide and repaglinide: Violation (−1) when a(d) == 'Up', Compliance when
     a(d) == 'No'. Down and Steady score 0 under both options (D32):
     lowering or keeping a dose at goal does not breach the hypoglycaemia
     caution. Younger visits score 0 under both options.
@@ -238,8 +239,8 @@ def r17(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     _, controlled, _ = _lab_states(df, cfg)
     scope = controlled & _older(df, cfg)
-    return _scores("R17", cfg, lambda d: _score(scope & _action(df, d).eq("Up"),
-                                                scope & _action(df, d).eq("No"), cfg=cfg))
+    return _scores("R17", cfg, lambda drug: _score(scope & _action(df, drug).eq("Up"),
+                                                   scope & _action(df, drug).eq("No"), cfg=cfg))
 
 
 def r11(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
@@ -247,22 +248,22 @@ def r11(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     R11 (proscriptive, metformin): no metformin with a lactic-acidosis risk condition.
 
     On RCS (any of diag_1-3 grouped as cfg['diag_groups']['r11_conditions']:
-    RenalFailure 584-586, COPD 490-496, Septicaemia 038): V (-1) when
-    a(metformin) in GIVEN, C when a(metformin) == 'No'.
+    RenalFailure 584-586, COPD 490-496, Septicaemia 038): Violation (−1) when
+    a(metformin) in GIVEN, Compliance when a(metformin) == 'No'.
 
     Source: renal impairment and hypoxic states are metformin
     contraindications (ADA Standards, hospital section).
     """
     rcs = _diag(df, cfg, 'r11_conditions')
-    return _scores("R11", cfg, lambda d: _score(rcs & _given(df, d),
-                                                rcs & _action(df, d).eq("No"), cfg=cfg))
+    return _scores("R11", cfg, lambda drug: _score(rcs & _given(df, drug),
+                                                   rcs & _action(df, drug).eq("No"), cfg=cfg))
 
 
 def r12(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     R12 (proscriptive, each TZD d): no thiazolidinedione at the first visit.
 
-    On is_first_visit == 1 (D30): V (-1) when a(d) in GIVEN, C when
+    On is_first_visit == 1 (D30): Violation (−1) when a(d) in GIVEN, Compliance when
     a(d) == 'No'. With no earlier visit, a TZD given here is taken as
     initiated in the hospital. This is the only rule that reads a flag.
 
@@ -271,15 +272,15 @@ def r12(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     _require(df, ['is_first_visit'])
     first = df['is_first_visit'].eq(1)
-    return _scores("R12", cfg, lambda d: _score(first & _given(df, d),
-                                                first & _action(df, d).eq("No"), cfg=cfg))
+    return _scores("R12", cfg, lambda drug: _score(first & _given(df, drug),
+                                                   first & _action(df, drug).eq("No"), cfg=cfg))
 
 
 def _hf_contraindication(df, cfg, rule):
-    """Shared R13/R14 body: on HF, V when a(d) in GIVEN, C when a(d) == 'No'."""
+    """Shared R13/R14 body: on HF, Violation when a(d) in GIVEN, Compliance when a(d) == 'No'."""
     hf = _diag(df, cfg, 'heart_failure')
-    return _scores(rule, cfg, lambda d: _score(hf & _given(df, d), hf & _action(df, d).eq("No"),
-                                               cfg=cfg))
+    return _scores(rule, cfg, lambda drug: _score(hf & _given(df, drug), hf & _action(df, drug).eq("No"),
+                                                  cfg=cfg))
 
 
 def r13(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
@@ -287,7 +288,7 @@ def r13(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     R13 (proscriptive, metformin): no metformin in heart failure.
 
     On HF (any of diag_1-3 grouped as cfg['diag_groups']['heart_failure'],
-    ICD-9 428): V (-1) when a(metformin) in GIVEN, C when
+    ICD-9 428): Violation (−1) when a(metformin) in GIVEN, Compliance when
     a(metformin) == 'No'.
 
     Source: ADA Standards 2008, S28: "In patients with treated CHF,
@@ -300,7 +301,7 @@ def r14(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     R14 (proscriptive, each TZD d): no thiazolidinedione in heart failure.
 
-    On HF: V (-1) when a(d) in GIVEN, C when a(d) == 'No'. TZDs cause fluid
+    On HF: Violation (−1) when a(d) in GIVEN, Compliance when a(d) == 'No'. TZDs cause fluid
     retention and can precipitate or worsen heart failure.
 
     Source: ADA Standards 2008, S28: "In patients with treated CHF,
@@ -320,9 +321,9 @@ def r15(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     R15 (mixed, insulin): caution with insulin when a thiazolidinedione is given (D33).
 
     On TZD_GIVEN (a(rosiglitazone) or a(pioglitazone) in GIVEN, same visit):
-    F (+1) when a(insulin) == 'Down', always (the doctor is taken to apply
-    the caution; the reason for the reduction is not recorded); V (-1) when
-    a(insulin) == 'Up'; C when a(insulin) == 'No'; Steady scores 0.
+    Followed (+1) when a(insulin) == 'Down', always (the doctor is taken to apply
+    the caution; the reason for the reduction is not recorded); Violation (−1) when
+    a(insulin) == 'Up'; Compliance when a(insulin) == 'No'; Steady scores 0.
     Replaces the S5 rule R15' (TZD increased in a patient on insulin).
 
     Source: ADA Standards 2007, S18: "Caution ... concurrent insulin therapy
@@ -331,9 +332,9 @@ def r15(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     "most common ... in combination with insulin").
     """
     tzd = _tzd_given(df, cfg)
-    return _scores("R15", cfg, lambda d: _score(tzd & _action(df, d).eq("Up"),
-                                                tzd & _action(df, d).eq("No"),
-                                                tzd & _action(df, d).eq("Down"), cfg=cfg))
+    return _scores("R15", cfg, lambda drug: _score(tzd & _action(df, drug).eq("Up"),
+                                                   tzd & _action(df, drug).eq("No"),
+                                                   tzd & _action(df, drug).eq("Down"), cfg=cfg))
 
 
 RULES = {"R07": r07, "R11": r11, "R12": r12, "R13": r13, "R14": r14, "R15": r15, "R17": r17}

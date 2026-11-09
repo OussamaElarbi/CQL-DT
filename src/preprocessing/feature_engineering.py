@@ -579,7 +579,8 @@ def add_prev_readmission_window(
         raise ValueError(f"{label_col} contains NaN.")
     invalid = set(df[label_col].astype(object).unique()) - set(PREV_READMISSION_WINDOW_MAP)
     if invalid:
-        raise ValueError(f"{label_col} has values outside {list(PREV_READMISSION_WINDOW_MAP)}: {sorted(map(str, invalid))}")
+        raise ValueError(f"{label_col} has values outside {list(PREV_READMISSION_WINDOW_MAP)}: "
+                         f"{sorted(map(str, invalid))}")
 
     def fn(out, grouped):
         # shift(1) so only E_{t-1}'s label is read, never E_t's (reward label);

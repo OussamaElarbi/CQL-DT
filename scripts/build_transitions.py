@@ -4,14 +4,13 @@ transition dataset of every configured split, then writes
 <output_dir>/<split>.npz and <output_dir>/transitions_meta.json.
 
 Config is loaded from configs/transitions.yaml (and its preprocess_config).
-Reads the Option 2 reward build only (D35). Run after scripts/build_rewards.py
-with:
+Paths resolve from the project root (D39). Reads the Option 2 reward build
+only (D35). Run after scripts/build_rewards.py with:
 
     python -m scripts.build_transitions
 """
 
 import json
-from pathlib import Path
 
 import numpy as np
 
@@ -21,6 +20,7 @@ from src.transitions import (
     load_config,
     load_rewards,
     load_split,
+    project_path,
     save_meta,
     save_transitions,
     split_summary,
@@ -28,15 +28,17 @@ from src.transitions import (
 
 if __name__ == "__main__":
     cfg = load_config("configs/transitions.yaml")
-    feature_cols = json.loads(Path(cfg['feature_columns']).read_text())
+    feature_cols = json.loads(project_path(cfg['feature_columns']).read_text())
     rewards, rewards_meta = load_rewards(cfg)
 
-    t1 = rewards_meta['tier1']
+    tier1_settings = rewards_meta['tier1']
     print(f"Rewards ({cfg['rewards_dir']}, built {rewards_meta['created_utc']}): "
-          f"compliance_reward={t1['compliance_reward']} | scoring={t1['scoring']} | "
-          f"enabled={','.join(t1['enabled'])} | older_adult={','.join(rewards_meta['ages']['older_adult'])} | "
+          f"compliance_reward={tier1_settings['compliance_reward']} | scoring={tier1_settings['scoring']} | "
+          f"enabled={','.join(tier1_settings['enabled'])} | "
+          f"older_adult={','.join(rewards_meta['ages']['older_adult'])} | "
           f"a1c_high={','.join(rewards_meta['labs']['a1c_high'])} | "
-          f"tier2 variants={','.join(rewards_meta['tier2']['variants'])}")
+          f"tier2 variants={','.join(rewards_meta['tier2']['variants'])} | "
+          f"tier2 scale={rewards_meta['tier2'].get('scale')}")
 
     # build and check every split before writing anything
     datasets = {}
@@ -55,12 +57,15 @@ if __name__ == "__main__":
 
     print(f"\n{'split':<6}{'N':>8}{'patients':>10}{'terminal':>10}{'bootstr.':>10}"
           f"{'link_next':>11}{'tier1_fires':>18}{'mean tier1':>12}{'mean tier2_main':>17}")
-    for split, s in summaries.items():
-        fires = f"{s['tier1_fires']:,} ({s['tier1_fires'] / s['n']:.1%})"
-        tier2 = float(datasets[split]['tier2_main'].astype(np.float64).mean())
-        print(f"{split:<6}{s['n']:>8,}{s['patients']:>10,}{s['terminal']:>10,}{s['bootstrapped']:>10,}"
-              f"{s['link_flag_next']:>11,}{fires:>18}{s['tier1_mean']:>12.4f}{tier2:>17.4f}")
+    for split, summary in summaries.items():
+        fires_text = f"{summary['tier1_fires']:,} ({summary['tier1_fires'] / summary['n']:.1%})"
+        tier2_main_mean = float(datasets[split]['tier2_main'].astype(np.float64).mean())
+        print(f"{split:<6}{summary['n']:>8,}{summary['patients']:>10,}{summary['terminal']:>10,}"
+              f"{summary['bootstrapped']:>10,}{summary['link_flag_next']:>11,}{fires_text:>18}"
+              f"{summary['tier1_mean']:>12.4f}{tier2_main_mean:>17.4f}")
 
-    shapes = {k: datasets[cfg['splits'][0]][k].shape[1] for k in ("state", "action", "tier1_per_rule")}
-    print(f"\nwidths: state {shapes['state']}, action {shapes['action']}, tier1_per_rule {shapes['tier1_per_rule']}")
+    first_split = datasets[cfg['splits'][0]]
+    array_widths = {key: first_split[key].shape[1] for key in ("state", "action", "tier1_per_rule")}
+    print(f"\nwidths: state {array_widths['state']}, action {array_widths['action']}, "
+          f"tier1_per_rule {array_widths['tier1_per_rule']}")
     print(f"Transitions saved to {cfg['output_dir']}/{{{','.join(cfg['splits'])}}}.npz, meta to {meta_path}")
