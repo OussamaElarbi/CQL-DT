@@ -1,6 +1,6 @@
 {
   "spec": "S6 v2",
-  "created_utc": "2026-11-09T15:49:49+00:00",
+  "created_utc": "2026-11-09T15:51:50+00:00",
   "state_columns": [
     "race__Caucasian",
     "race__AfricanAmerican",
@@ -274,7 +274,7 @@
       "patients": 10636,
       "terminal": 10636,
       "bootstrapped": 18629,
-      "link_flag_next": 5549,
+      "next_link_unreliable": 5549,
       "tier1_fires": 6986,
       "tier1_mean": -0.11358277806253203
     },
@@ -283,7 +283,7 @@
       "patients": 2279,
       "terminal": 2279,
       "bootstrapped": 4014,
-      "link_flag_next": 1153,
+      "next_link_unreliable": 1153,
       "tier1_fires": 1465,
       "tier1_mean": -0.10344827586206896
     },
@@ -292,7 +292,7 @@
       "patients": 2279,
       "terminal": 2279,
       "bootstrapped": 3991,
-      "link_flag_next": 1160,
+      "next_link_unreliable": 1160,
       "tier1_fires": 1448,
       "tier1_mean": -0.10334928229665072
     }
@@ -305,8 +305,8 @@
     "data/processed/feature_columns.json": "600c2a017b5926c1630c7770b6ef9fa1f2159173694b6e96cf8f0ce12623dd27"
   },
   "transitions_sha256": {
-    "train": "ffd2f517e9483e3e628b444a2f9bbb819866290705346b9bfb54b31544a3a050",
-    "val": "56941916ac74e099dfc2899bf1356f046a584d220225d09547e679c535ed3d03",
-    "test": "14a9c92c152d79beb07c9e019f391c29f5c7b372ec1acafae120942a31a9ed64"
+    "train": "5aff5c81e916893864917beec8d6a17ebbf064ce08a2f31df534be9e19592bb7",
+    "val": "04bb7110b27a026842761b918677bda5b86cf24a3292ba5073b450447d7a0530",
+    "test": "a861ba6b6065c1de9bea371e7630a90825d3f7691e34c2e130b0dad5a9843051"
   }
 }

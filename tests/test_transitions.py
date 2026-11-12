@@ -124,7 +124,7 @@ def cfg(tmp_path, monkeypatch, preprocess_cfg):
         "tier2_variants": ["main"],
         "rules": RULES,
         "link_flags": ["missing_data_flag", "regimen_change_flag"],
-        "s2_weight": 0.5,
+        "unreliable_link_loss_weight": 0.5,
         "fires_tol": 1e-6,
         "sum_tol": 1e-5,
         "dtype_state": "float32",
@@ -181,9 +181,16 @@ def test_next_state_and_terminal_rows(data):
 
 def test_flagged_visit_marks_the_visit_before(data):
     # encounter 20 (row 1) is flagged -> encounter 10 (row 0) has an unreliable link
-    assert data['link_flag_next'].tolist() == [1, 0, 0, 0, 0, 0]
-    assert data['weight_s2'].tolist() == [0.5, 1, 1, 1, 1, 1]
-    assert data['done_s3'].tolist() == [1, 0, 1, 1, 0, 1]
+    assert data['next_link_unreliable'].tolist() == [1, 0, 0, 0, 0, 0]
+    assert data['link_loss_weight'].tolist() == [0.5, 1, 1, 1, 1, 1]
+    assert data['done_cut_at_link'].tolist() == [1, 0, 1, 1, 0, 1]
+
+
+def test_npz_uses_clear_field_names(data, saved, cfg):
+    with np.load(project_path(cfg['output_dir']) / f"{SPLIT}.npz") as npz_file:
+        npz_keys = set(npz_file.files)
+    assert {"next_link_unreliable", "link_loss_weight", "done_cut_at_link"} <= npz_keys
+    assert not {"link_flag_next", "weight_s2", "done_s3"} & npz_keys
 
 
 def test_link_flag_never_crosses_patients(tmp_path, cfg, feature_cols):
@@ -194,7 +201,7 @@ def test_link_flag_never_crosses_patients(tmp_path, cfg, feature_cols):
     rewards, _ = load_rewards(cfg)
     split_with_rewards = load_split(SPLIT, rewards, cfg)
     transitions = build_transitions(split_with_rewards, feature_cols, cfg)
-    assert transitions['link_flag_next'].sum() == 0          # row before it is patient 102's terminal visit
+    assert transitions['next_link_unreliable'].sum() == 0          # row before it is patient 102's terminal visit
     check_transitions(transitions, split_with_rewards, cfg)
 
 
@@ -217,7 +224,7 @@ def test_checks_pass_and_summary(data, df, cfg):
     check_transitions(data, df, cfg)
     summary = split_summary(data)
     assert (summary['n'], summary['patients'], summary['terminal'], summary['bootstrapped']) == (6, 3, 3, 3)
-    assert (summary['link_flag_next'], summary['tier1_fires']) == (1, 3)
+    assert (summary['next_link_unreliable'], summary['tier1_fires']) == (1, 3)
 
 
 # ---------------------------------------------------------------- guards

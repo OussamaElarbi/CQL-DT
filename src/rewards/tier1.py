@@ -10,7 +10,8 @@ by drug and by rule.
 
 Notation, as in Spec S5c Part 0-1 (every term is at visit t; no rule uses
 t-1, so no rule depends on the S4 masking or on LINKED):
-- a(d) = action_<d>; GIVEN = {Down, Steady, Up} (the drug is prescribed).
+- action_<drug> is the action column of each drug; GIVEN = {Down, Steady, Up}
+  (the drug is prescribed).
 - Labs (D25), from configs/reward.yaml 'labs':
   HIGH_GLU = max_glu_serum in glucose_high; NORM_GLU = max_glu_serum in
   glucose_norm;
@@ -107,13 +108,13 @@ def _lab(df: pd.DataFrame, col: str, values: list[str]) -> pd.Series:
 
 
 def _action(df: pd.DataFrame, drug: str) -> pd.Series:
-    """a(drug): action_<drug> at visit t, as object."""
+    """action_<drug> at visit t, as object."""
     _require(df, [f"action_{drug}"])
     return df[f"action_{drug}"].astype(object)
 
 
 def _given(df: pd.DataFrame, drug: str) -> pd.Series:
-    """a(drug) in GIVEN: the drug is prescribed at visit t."""
+    """action_<drug> in GIVEN: the drug is prescribed at visit t."""
     return _action(df, drug).isin(GIVEN)
 
 
@@ -206,8 +207,8 @@ def r07(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     R07 (prescriptive, insulin): insulin when glucose is poorly controlled.
 
-    On HIGH (D25): Followed (+1) when a(insulin) in GIVEN, Violation (−1) when
-    a(insulin) == 'No'. The +1 does not depend on compliance_reward (D26).
+    On HIGH (D25): Followed (+1) when action_insulin in GIVEN, Violation (−1) when
+    action_insulin == 'No'. The +1 does not depend on compliance_reward (D26).
     HIGH uses labs.a1c_high, default [>7, >8]: above the A1C goal (D29).
 
     Source: ADA Standards 2008, S37: "Insulin is the preferred drug to treat
@@ -224,8 +225,8 @@ def r17(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     R17 (proscriptive, insulin and each secretagogue): no dose increase when glucose is controlled.
 
     On CONTROLLED and OLDER (D25, D38), for insulin, glimepiride, glyburide,
-    glipizide and repaglinide: Violation (−1) when a(d) == 'Up', Compliance when
-    a(d) == 'No'. Down and Steady score 0 under both options (D32):
+    glipizide and repaglinide: Violation (−1) when action_<drug> == 'Up', Compliance when
+    action_<drug> == 'No'. Down and Steady score 0 under both options (D32):
     lowering or keeping a dose at goal does not breach the hypoglycaemia
     caution. Younger visits score 0 under both options.
 
@@ -246,10 +247,9 @@ def r17(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 def r11(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     R11 (proscriptive, metformin): no metformin with a lactic-acidosis risk condition.
-
     On RCS (any of diag_1-3 grouped as cfg['diag_groups']['r11_conditions']:
     RenalFailure 584-586, COPD 490-496, Septicaemia 038): Violation (−1) when
-    a(metformin) in GIVEN, Compliance when a(metformin) == 'No'.
+    action_metformin in GIVEN, Compliance when action_metformin == 'No'.
 
     Source: renal impairment and hypoxic states are metformin
     contraindications (ADA Standards, hospital section).
@@ -261,10 +261,10 @@ def r11(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 def r12(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
-    R12 (proscriptive, each TZD d): no thiazolidinedione at the first visit.
+    R12 (proscriptive, each TZD): no thiazolidinedione at the first visit.
 
-    On is_first_visit == 1 (D30): Violation (−1) when a(d) in GIVEN, Compliance when
-    a(d) == 'No'. With no earlier visit, a TZD given here is taken as
+    On is_first_visit == 1 (D30): Violation (−1) when action_<drug> in GIVEN, Compliance when
+    action_<drug> == 'No'. With no earlier visit, a TZD given here is taken as
     initiated in the hospital. This is the only rule that reads a flag.
 
     Source: ADA Standards 2007, S29: thiazolidinediones are "not suitable
@@ -277,7 +277,7 @@ def r12(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 
 def _hf_contraindication(df, cfg, rule):
-    """Shared R13/R14 body: on HF, Violation when a(d) in GIVEN, Compliance when a(d) == 'No'."""
+    """Shared R13/R14 body: on HF, Violation when action_<drug> in GIVEN, Compliance when action_<drug> == 'No'."""
     hf = _diag(df, cfg, 'heart_failure')
     return _scores(rule, cfg, lambda drug: _score(hf & _given(df, drug), hf & _action(df, drug).eq("No"),
                                                   cfg=cfg))
@@ -288,8 +288,8 @@ def r13(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     R13 (proscriptive, metformin): no metformin in heart failure.
 
     On HF (any of diag_1-3 grouped as cfg['diag_groups']['heart_failure'],
-    ICD-9 428): Violation (−1) when a(metformin) in GIVEN, Compliance when
-    a(metformin) == 'No'.
+    ICD-9 428): Violation (−1) when action_metformin in GIVEN, Compliance when
+    action_metformin == 'No'.
 
     Source: ADA Standards 2008, S28: "In patients with treated CHF,
     metformin and TZD use are contraindicated. (C)"
@@ -299,9 +299,9 @@ def r13(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 def r14(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
-    R14 (proscriptive, each TZD d): no thiazolidinedione in heart failure.
+    R14 (proscriptive, each TZD): no thiazolidinedione in heart failure.
 
-    On HF: Violation (−1) when a(d) in GIVEN, Compliance when a(d) == 'No'. TZDs cause fluid
+    On HF: Violation (−1) when action_<drug> in GIVEN, Compliance when action_<drug> == 'No'. TZDs cause fluid
     retention and can precipitate or worsen heart failure.
 
     Source: ADA Standards 2008, S28: "In patients with treated CHF,
@@ -311,7 +311,7 @@ def r14(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 
 def _tzd_given(df: pd.DataFrame, cfg: dict) -> pd.Series:
-    """TZD_GIVEN: a(d) in GIVEN for some d in drug_classes['thiazolidinediones']."""
+    """TZD_GIVEN: action_<drug> in GIVEN for some drug in drug_classes['thiazolidinediones']."""
     return pd.concat([_given(df, d) for d in cfg['drug_classes']['thiazolidinediones']],
                      axis=1).any(axis=1)
 
@@ -320,10 +320,10 @@ def r15(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
     R15 (mixed, insulin): caution with insulin when a thiazolidinedione is given (D33).
 
-    On TZD_GIVEN (a(rosiglitazone) or a(pioglitazone) in GIVEN, same visit):
-    Followed (+1) when a(insulin) == 'Down', always (the doctor is taken to apply
+    On TZD_GIVEN (action_rosiglitazone or action_pioglitazone in GIVEN, same visit):
+    Followed (+1) when action_insulin == 'Down', always (the doctor is taken to apply
     the caution; the reason for the reduction is not recorded); Violation (−1) when
-    a(insulin) == 'Up'; Compliance when a(insulin) == 'No'; Steady scores 0.
+    action_insulin == 'Up'; Compliance when action_insulin == 'No'; Steady scores 0.
     Replaces the S5 rule R15' (TZD increased in a patient on insulin).
 
     Source: ADA Standards 2007, S18: "Caution ... concurrent insulin therapy

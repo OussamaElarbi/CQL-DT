@@ -12,8 +12,7 @@ import pytest
 import yaml
 
 from src.action_space import ACTION_COLS
-from src.rewards import build_rewards, check_rewards, summarise_rewards
-from src.rewards import tier1
+from src.rewards import build_rewards, check_rewards, summarise_rewards, tier1
 from src.rewards.build import rule_config
 from src.rewards.tier2 import compute_tier2
 

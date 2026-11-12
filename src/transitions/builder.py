@@ -48,7 +48,7 @@ def project_path(path: str | Path) -> Path:
 META_NAME = "transitions_meta.json"
 REWARDS_META_NAME = "rewards_meta.json"
 RULE_COLUMN = re.compile(r"^R\d{2}$")          # rule totals in rewards.csv (R07, R11, ...)
-FLOAT_KEYS_FIXED = ["state", "next_state", "tier1", "tier1_per_drug", "tier1_per_rule", "weight_s2"]
+FLOAT_KEYS_FIXED = ["state", "next_state", "tier1", "tier1_per_drug", "tier1_per_rule", "link_loss_weight"]
 
 
 # ---------------------------------------------------------------- helpers
@@ -270,8 +270,8 @@ def build_transitions(df: pd.DataFrame, feature_cols: dict, cfg: dict) -> dict[s
         uint8; tier1 [N] float32; tier1_per_drug [N, 8] float32
         (ACTION_COLS order); tier1_per_rule [N, R] float32 (cfg['rules']
         order); tier1_fires [N] uint8 (D34); tier2_<variant> [N] float32;
-        link_flag_next [N] uint8, weight_s2 [N] float32, done_s3 [N]
-        uint8 (D22).
+        next_link_unreliable [N] uint8, link_loss_weight [N] float32,
+        done_cut_at_link [N] uint8 (D22).
 
     Raises
     ------
@@ -317,9 +317,9 @@ def build_transitions(df: pd.DataFrame, feature_cols: dict, cfg: dict) -> dict[s
         "tier1_per_rule": df[cfg['rules']].to_numpy(np.float32),
         "tier1_fires": (np.abs(tier1) > cfg['fires_tol']).astype(np.uint8),
         **{f"tier2_{variant}": df[f"tier2_{variant}"].to_numpy(np.float32) for variant in cfg['tier2_variants']},
-        "link_flag_next": next_visit_is_flagged.astype(np.uint8),
-        "weight_s2": np.where(next_visit_is_flagged, cfg['s2_weight'], 1.0).astype(np.float32),
-        "done_s3": (is_last_visit_row | next_visit_is_flagged).astype(np.uint8),
+        "next_link_unreliable": next_visit_is_flagged.astype(np.uint8),
+        "link_loss_weight": np.where(next_visit_is_flagged, cfg['unreliable_link_loss_weight'], 1.0).astype(np.float32),
+        "done_cut_at_link": (is_last_visit_row | next_visit_is_flagged).astype(np.uint8),
     }
     return data
 
@@ -405,13 +405,13 @@ def check_transitions(data: dict[str, np.ndarray], df: pd.DataFrame, cfg: dict) 
     visit_is_flagged = df[cfg['link_flags']].to_numpy().astype(bool).any(axis=1)
     expected_link_flag = np.zeros(n_rows, dtype=bool)
     expected_link_flag[bootstrapped_rows] = visit_is_flagged[bootstrapped_rows + 1]
-    _check(np.array_equal(data['link_flag_next'].astype(bool), expected_link_flag), 7,
-           "link_flag_next differs from the next visit's link flags (or is set on a done = 1 row)")
+    _check(np.array_equal(data['next_link_unreliable'].astype(bool), expected_link_flag), 7,
+           "next_link_unreliable differs from the next visit's link flags (or is set on a done = 1 row)")
 
     # 8. sensitivity fields
-    _check(np.all(data['done_s3'] >= data['done']), 8, "done_s3 < done")
-    _check(np.isin(data['weight_s2'], [cfg['s2_weight'], 1.0]).all(), 8,
-           f"weight_s2 outside {{{cfg['s2_weight']}, 1}}")
+    _check(np.all(data['done_cut_at_link'] >= data['done']), 8, "done_cut_at_link < done")
+    _check(np.isin(data['link_loss_weight'], [cfg['unreliable_link_loss_weight'], 1.0]).all(), 8,
+           f"link_loss_weight outside {{{cfg['unreliable_link_loss_weight']}, 1}}")
 
     # 9. finite floats
     for key in _float_keys(cfg):
@@ -437,7 +437,7 @@ def split_summary(data: dict[str, np.ndarray]) -> dict:
         "patients": len(np.unique(data['episode_id'])),
         "terminal": int(done.sum()),
         "bootstrapped": int((~done).sum()),
-        "link_flag_next": int(data['link_flag_next'].sum()),
+        "next_link_unreliable": int(data['next_link_unreliable'].sum()),
         "tier1_fires": int(data['tier1_fires'].sum()),
         "tier1_mean": float(data['tier1'].astype(np.float64).mean()),
     }

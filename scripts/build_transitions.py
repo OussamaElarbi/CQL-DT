@@ -56,12 +56,12 @@ if __name__ == "__main__":
     meta_path = save_meta(summaries, feature_cols, rewards_meta, cfg)
 
     print(f"\n{'split':<6}{'N':>8}{'patients':>10}{'terminal':>10}{'bootstr.':>10}"
-          f"{'link_next':>11}{'tier1_fires':>18}{'mean tier1':>12}{'mean tier2_main':>17}")
+          f"{'next_link_unreliable':>22}{'tier1_fires':>18}{'mean tier1':>12}{'mean tier2_main':>17}")
     for split, summary in summaries.items():
         fires_text = f"{summary['tier1_fires']:,} ({summary['tier1_fires'] / summary['n']:.1%})"
         tier2_main_mean = float(datasets[split]['tier2_main'].astype(np.float64).mean())
         print(f"{split:<6}{summary['n']:>8,}{summary['patients']:>10,}{summary['terminal']:>10,}"
-              f"{summary['bootstrapped']:>10,}{summary['link_flag_next']:>11,}{fires_text:>18}"
+              f"{summary['bootstrapped']:>10,}{summary['next_link_unreliable']:>22,}{fires_text:>18}"
               f"{summary['tier1_mean']:>12.4f}{tier2_main_mean:>17.4f}")
 
     first_split = datasets[cfg['splits'][0]]

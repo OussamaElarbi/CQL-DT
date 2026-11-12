@@ -8,7 +8,7 @@ splits: [train, val, test]
 tier2_variants: [main, run2, run3]                  # must exist as tier2_<variant> in rewards.csv
 rules: [R07, R11, R12, R13, R14, R15, R17]          # order of tier1_per_rule; must match the rule columns
 link_flags: [missing_data_flag, regimen_change_flag]   # D22
-s2_weight: 0.5
+unreliable_link_loss_weight: 0.5
 fires_tol: 1.0e-6                                   # D34
 sum_tol: 1.0e-5                                     # float32 sums (check 6)
 dtype_state: float32
