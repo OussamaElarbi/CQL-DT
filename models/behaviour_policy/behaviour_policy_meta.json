@@ -1,0 +1,863 @@
+{
+  "spec": "S7a",
+  "created_utc": "2026-11-12T15:57:49+00:00",
+  "method": "knn",
+  "chosen_neighbour_count": 61,
+  "chosen_distance": "manhattan",
+  "selection_score": "lowest mean total Brier score over the grouped cross-validation folds",
+  "cross_validation_seconds": 61.25112354091834,
+  "cross_validation_table": [
+    {
+      "neighbour_count": 21,
+      "distance": "euclidean",
+      "brier_mean": 1.6442949753967508,
+      "brier_sd": 0.020770811690710083,
+      "log_loss_mean": 3.6711847990175697,
+      "accuracy_mean": 86.36682662486052,
+      "brier_per_drug": {
+        "metformin": 0.27655721900050084,
+        "insulin": 0.5974368413231423,
+        "repaglinide": 0.039994544266867785,
+        "glimepiride": 0.09552611044392471,
+        "glyburide": 0.1751576795137856,
+        "glipizide": 0.21593953149096107,
+        "rosiglitazone": 0.11325379772987758,
+        "pioglitazone": 0.13042925162769078
+      }
+    },
+    {
+      "neighbour_count": 21,
+      "distance": "manhattan",
+      "brier_mean": 1.6102018640394884,
+      "brier_sd": 0.019892531290701863,
+      "log_loss_mean": 3.617848578167165,
+      "accuracy_mean": 86.65257643026874,
+      "brier_per_drug": {
+        "metformin": 0.2700265584774565,
+        "insulin": 0.5868335268714964,
+        "repaglinide": 0.03939110001752424,
+        "glimepiride": 0.09361459534041656,
+        "glyburide": 0.17099306698617492,
+        "glipizide": 0.2113683254872008,
+        "rosiglitazone": 0.11076809941540695,
+        "pioglitazone": 0.12720659144381213
+      }
+    },
+    {
+      "neighbour_count": 36,
+      "distance": "euclidean",
+      "brier_mean": 1.6271905849499977,
+      "brier_sd": 0.021578129669489094,
+      "log_loss_mean": 3.4060753012814393,
+      "accuracy_mean": 86.368535588237,
+      "brier_per_drug": {
+        "metformin": 0.27364901952492265,
+        "insulin": 0.5903281637253283,
+        "repaglinide": 0.0396464164800534,
+        "glimepiride": 0.0946856002003299,
+        "glyburide": 0.17366413942213427,
+        "glipizide": 0.2139248675064375,
+        "rosiglitazone": 0.11247379772540023,
+        "pioglitazone": 0.12881858036539112
+      }
+    },
+    {
+      "neighbour_count": 36,
+      "distance": "manhattan",
+      "brier_mean": 1.5940457542061544,
+      "brier_sd": 0.02107853118520815,
+      "log_loss_mean": 3.3517373967074278,
+      "accuracy_mean": 86.61712445209923,
+      "brier_per_drug": {
+        "metformin": 0.2672147786536792,
+        "insulin": 0.5799632294316946,
+        "repaglinide": 0.03917935363478513,
+        "glimepiride": 0.09270465173171918,
+        "glyburide": 0.1691746629274884,
+        "glipizide": 0.20897400610021516,
+        "rosiglitazone": 0.1105370274077236,
+        "pioglitazone": 0.126298044318849
+      }
+    },
+    {
+      "neighbour_count": 61,
+      "distance": "euclidean",
+      "brier_mean": 1.6251520840296145,
+      "brier_sd": 0.02078253391958488,
+      "log_loss_mean": 3.2609273667477843,
+      "accuracy_mean": 86.32497110524079,
+      "brier_per_drug": {
+        "metformin": 0.2733474674306258,
+        "insulin": 0.5892159919249399,
+        "repaglinide": 0.039551212532728044,
+        "glimepiride": 0.0944615862643462,
+        "glyburide": 0.17358820596387922,
+        "glipizide": 0.2139273111899111,
+        "rosiglitazone": 0.11254957814612347,
+        "pioglitazone": 0.12851073057706078
+      }
+    },
+    {
+      "neighbour_count": 61,
+      "distance": "manhattan",
+      "brier_mean": 1.5909177006172477,
+      "brier_sd": 0.02110147494552438,
+      "log_loss_mean": 3.202621426456852,
+      "accuracy_mean": 86.53554242926387,
+      "brier_per_drug": {
+        "metformin": 0.2670206806326668,
+        "insulin": 0.577852637842862,
+        "repaglinide": 0.03908556397442121,
+        "glimepiride": 0.09253505467480408,
+        "glyburide": 0.16932176019346137,
+        "glipizide": 0.20875100961688964,
+        "rosiglitazone": 0.11034095474177304,
+        "pioglitazone": 0.12601003894036927
+      }
+    },
+    {
+      "neighbour_count": 103,
+      "distance": "euclidean",
+      "brier_mean": 1.6315540790208574,
+      "brier_sd": 0.021138456433306783,
+      "log_loss_mean": 3.1906329301568563,
+      "accuracy_mean": 86.24680445526796,
+      "brier_per_drug": {
+        "metformin": 0.2750105352959224,
+        "insulin": 0.5906112389960486,
+        "repaglinide": 0.03944799429666696,
+        "glimepiride": 0.09468925470185993,
+        "glyburide": 0.17462789910800497,
+        "glipizide": 0.21510077984808768,
+        "rosiglitazone": 0.11298937251177348,
+        "pioglitazone": 0.12907700426249327
+      }
+    },
+    {
+      "neighbour_count": 103,
+      "distance": "manhattan",
+      "brier_mean": 1.5963743896069869,
+      "brier_sd": 0.021271151206945872,
+      "log_loss_mean": 3.1277060227551656,
+      "accuracy_mean": 86.46805676412387,
+      "brier_per_drug": {
+        "metformin": 0.2683386683758009,
+        "insulin": 0.5790094783023987,
+        "repaglinide": 0.03907607793955919,
+        "glimepiride": 0.09286655846926176,
+        "glyburide": 0.17042020008367284,
+        "glipizide": 0.2094072597178406,
+        "rosiglitazone": 0.11090225739942264,
+        "pioglitazone": 0.12635388931903013
+      }
+    },
+    {
+      "neighbour_count": 175,
+      "distance": "euclidean",
+      "brier_mean": 1.6419394195266803,
+      "brier_sd": 0.021151143974565946,
+      "log_loss_mean": 3.1597910389338817,
+      "accuracy_mean": 86.17590195815953,
+      "brier_per_drug": {
+        "metformin": 0.2772686507983988,
+        "insulin": 0.5942395838517703,
+        "repaglinide": 0.039515422817400885,
+        "glimepiride": 0.09501921756956216,
+        "glyburide": 0.1761542273906427,
+        "glipizide": 0.21678352160992165,
+        "rosiglitazone": 0.1133527877415206,
+        "pioglitazone": 0.1296060077474634
+      }
+    },
+    {
+      "neighbour_count": 175,
+      "distance": "manhattan",
+      "brier_mean": 1.6058871508274986,
+      "brier_sd": 0.021423386987118,
+      "log_loss_mean": 3.0951467293128894,
+      "accuracy_mean": 86.3873296613344,
+      "brier_per_drug": {
+        "metformin": 0.2701200703480203,
+        "insulin": 0.5821142421356583,
+        "repaglinide": 0.03913986893551149,
+        "glimepiride": 0.0932289193932994,
+        "glyburide": 0.17187033133430346,
+        "glipizide": 0.21091549074182914,
+        "rosiglitazone": 0.11139450601823069,
+        "pioglitazone": 0.12710372192064573
+      }
+    },
+    {
+      "neighbour_count": 297,
+      "distance": "euclidean",
+      "brier_mean": 1.6553530021826923,
+      "brier_sd": 0.021450967603720044,
+      "log_loss_mean": 3.1585917669652117,
+      "accuracy_mean": 86.09346698637914,
+      "brier_per_drug": {
+        "metformin": 0.27983513277487343,
+        "insulin": 0.5995077248382532,
+        "repaglinide": 0.03958325610311472,
+        "glimepiride": 0.09550906190046489,
+        "glyburide": 0.17776019930721937,
+        "glipizide": 0.21875515375003482,
+        "rosiglitazone": 0.11397297090263243,
+        "pioglitazone": 0.13042950260609926
+      }
+    },
+    {
+      "neighbour_count": 297,
+      "distance": "manhattan",
+      "brier_mean": 1.6197620541424005,
+      "brier_sd": 0.021287536925973818,
+      "log_loss_mean": 3.0931268910567637,
+      "accuracy_mean": 86.328386988652,
+      "brier_per_drug": {
+        "metformin": 0.2727906296890722,
+        "insulin": 0.5868368096364123,
+        "repaglinide": 0.039282164074312134,
+        "glimepiride": 0.0938822822280145,
+        "glyburide": 0.17362988216106476,
+        "glipizide": 0.21298156595370835,
+        "rosiglitazone": 0.11228489222125453,
+        "pioglitazone": 0.12807382817856167
+      }
+    },
+    {
+      "neighbour_count": 504,
+      "distance": "euclidean",
+      "brier_mean": 1.6717510694946245,
+      "brier_sd": 0.02186682192311931,
+      "log_loss_mean": 3.1747015665452856,
+      "accuracy_mean": 85.99650910913017,
+      "brier_per_drug": {
+        "metformin": 0.2829851526320217,
+        "insulin": 0.606446603319905,
+        "repaglinide": 0.03971375301035109,
+        "glimepiride": 0.09600995379696674,
+        "glyburide": 0.17969069530629297,
+        "glipizide": 0.22107374798170118,
+        "rosiglitazone": 0.11451832774921251,
+        "pioglitazone": 0.13131283569817329
+      }
+    },
+    {
+      "neighbour_count": 504,
+      "distance": "manhattan",
+      "brier_mean": 1.6367852245561427,
+      "brier_sd": 0.021943261585983757,
+      "log_loss_mean": 3.1085113296414884,
+      "accuracy_mean": 86.22075082706192,
+      "brier_per_drug": {
+        "metformin": 0.27617932619831675,
+        "insulin": 0.5932158460105013,
+        "repaglinide": 0.03947756115632644,
+        "glimepiride": 0.09459402918472005,
+        "glyburide": 0.17573844515701198,
+        "glipizide": 0.21534264223624128,
+        "rosiglitazone": 0.113063147621705,
+        "pioglitazone": 0.12917422699131959
+      }
+    },
+    {
+      "neighbour_count": 855,
+      "distance": "euclidean",
+      "brier_mean": 1.6897351469084056,
+      "brier_sd": 0.022149374608260188,
+      "log_loss_mean": 3.202927256550874,
+      "accuracy_mean": 85.84744251603905,
+      "brier_per_drug": {
+        "metformin": 0.28636237401273373,
+        "insulin": 0.6140913970421339,
+        "repaglinide": 0.039832600677402075,
+        "glimepiride": 0.09661308530756288,
+        "glyburide": 0.18172341477834958,
+        "glipizide": 0.22366910511768207,
+        "rosiglitazone": 0.11518061984660885,
+        "pioglitazone": 0.13226255012593283
+      }
+    },
+    {
+      "neighbour_count": 855,
+      "distance": "manhattan",
+      "brier_mean": 1.6564883325116722,
+      "brier_sd": 0.022476950875663038,
+      "log_loss_mean": 3.1375932917693925,
+      "accuracy_mean": 86.10243754825584,
+      "brier_per_drug": {
+        "metformin": 0.2800169757472769,
+        "insulin": 0.6010379559062037,
+        "repaglinide": 0.039647441103387006,
+        "glimepiride": 0.09530631707205564,
+        "glyburide": 0.17808788930659267,
+        "glipizide": 0.2182352577100036,
+        "rosiglitazone": 0.11385289006112213,
+        "pioglitazone": 0.13030360560503046
+      }
+    },
+    {
+      "neighbour_count": 1453,
+      "distance": "euclidean",
+      "brier_mean": 1.7096343020590912,
+      "brier_sd": 0.02255659017167431,
+      "log_loss_mean": 3.2397193090988003,
+      "accuracy_mean": 85.71674133206618,
+      "brier_per_drug": {
+        "metformin": 0.29018746113681954,
+        "insulin": 0.6228657038373778,
+        "repaglinide": 0.03996676504413429,
+        "glimepiride": 0.09715033957650655,
+        "glyburide": 0.1839671542438068,
+        "glipizide": 0.22640073642849767,
+        "rosiglitazone": 0.11581194887272006,
+        "pioglitazone": 0.1332841929192285
+      }
+    },
+    {
+      "neighbour_count": 1453,
+      "distance": "manhattan",
+      "brier_mean": 1.6790265971580525,
+      "brier_sd": 0.022626901057658032,
+      "log_loss_mean": 3.1772043326866144,
+      "accuracy_mean": 85.95422536376425,
+      "brier_per_drug": {
+        "metformin": 0.28438619759906664,
+        "insulin": 0.6104439386202981,
+        "repaglinide": 0.03981413116450301,
+        "glimepiride": 0.09600314495145447,
+        "glyburide": 0.18067663819508092,
+        "glipizide": 0.22148575203819357,
+        "rosiglitazone": 0.11464354991681291,
+        "pioglitazone": 0.1315732446726426
+      }
+    },
+    {
+      "neighbour_count": 2467,
+      "distance": "euclidean",
+      "brier_mean": 1.7315433107754346,
+      "brier_sd": 0.022717517045079995,
+      "log_loss_mean": 3.2858637853021384,
+      "accuracy_mean": 85.52837865104968,
+      "brier_per_drug": {
+        "metformin": 0.294543733642068,
+        "insulin": 0.6326010366229994,
+        "repaglinide": 0.04010683439206187,
+        "glimepiride": 0.0977078187821292,
+        "glyburide": 0.1863515705397441,
+        "glipizide": 0.22938544009370498,
+        "rosiglitazone": 0.11648607187347064,
+        "pioglitazone": 0.13436080482925603
+      }
+    },
+    {
+      "neighbour_count": 2467,
+      "distance": "manhattan",
+      "brier_mean": 1.7046220224725783,
+      "brier_sd": 0.0228703094777752,
+      "log_loss_mean": 3.2281917403388354,
+      "accuracy_mean": 85.83590974953592,
+      "brier_per_drug": {
+        "metformin": 0.2893136973067755,
+        "insulin": 0.6217293779496671,
+        "repaglinide": 0.039977752198433136,
+        "glimepiride": 0.0967857658043112,
+        "glyburide": 0.1835111247626662,
+        "glipizide": 0.22497863028532952,
+        "rosiglitazone": 0.11546739581730892,
+        "pioglitazone": 0.1328582783480869
+      }
+    }
+  ],
+  "validation_metrics": {
+    "main": {
+      "per_drug": {
+        "metformin": {
+          "accuracy": 81.66216430955029,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 81.2331161608136,
+          "per_level": {
+            "No": {
+              "visits": 5112,
+              "correct_percent": 99.8435054773083
+            },
+            "Down": {
+              "visits": 32,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 1096,
+              "correct_percent": 3.1934306569343067
+            },
+            "Up": {
+              "visits": 53,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.4434164856943181,
+          "brier": 0.25932953454199204,
+          "expected_calibration_error": 0.04106827025551418,
+          "minimum_probability_of_doctor_level": 0.016393441706895828
+        },
+        "insulin": {
+          "accuracy": 55.8716033688225,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 43.30208167805498,
+          "per_level": {
+            "No": {
+              "visits": 2725,
+              "correct_percent": 95.19266055045873
+            },
+            "Down": {
+              "visits": 863,
+              "correct_percent": 15.758980301274622
+            },
+            "Steady": {
+              "visits": 1825,
+              "correct_percent": 34.73972602739726
+            },
+            "Up": {
+              "visits": 880,
+              "correct_percent": 17.272727272727273
+            }
+          },
+          "cross_entropy": 1.0480731401920038,
+          "brier": 0.5792460479111997,
+          "expected_calibration_error": 0.05934254726847573,
+          "minimum_probability_of_doctor_level": 0.032786883413791656
+        },
+        "repaglinide": {
+          "accuracy": 98.5539488320356,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 98.5539488320356,
+          "per_level": {
+            "No": {
+              "visits": 6202,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 1,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 85,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 5,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.06293725561235698,
+          "brier": 0.027549838897524118,
+          "expected_calibration_error": 0.0009586541599260062,
+          "minimum_probability_of_doctor_level": 0.016393441706895828
+        },
+        "glimepiride": {
+          "accuracy": 94.12045129508978,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 94.12045129508978,
+          "per_level": {
+            "No": {
+              "visits": 5923,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 14,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 339,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 17,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.19593229347262836,
+          "brier": 0.09992017073147225,
+          "expected_calibration_error": 0.02001443242450855,
+          "minimum_probability_of_doctor_level": 0.016393441706895828
+        },
+        "glyburide": {
+          "accuracy": 88.28857460670586,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 88.17733990147784,
+          "per_level": {
+            "No": {
+              "visits": 5549,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 36,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 655,
+              "correct_percent": 1.0687022900763359
+            },
+            "Up": {
+              "visits": 53,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.3312040969845521,
+          "brier": 0.17857075583881785,
+          "expected_calibration_error": 0.035279899196255,
+          "minimum_probability_of_doctor_level": 0.016393441706895828
+        },
+        "glipizide": {
+          "accuracy": 86.11155251867154,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 86.07977117432067,
+          "per_level": {
+            "No": {
+              "visits": 5417,
+              "correct_percent": 99.98153959756323
+            },
+            "Down": {
+              "visits": 44,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 791,
+              "correct_percent": 0.37926675094816686
+            },
+            "Up": {
+              "visits": 41,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.3748987055976962,
+          "brier": 0.20721547536257384,
+          "expected_calibration_error": 0.04251406224225185,
+          "minimum_probability_of_doctor_level": 0.016393441706895828
+        },
+        "rosiglitazone": {
+          "accuracy": 93.34180835849357,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 93.34180835849357,
+          "per_level": {
+            "No": {
+              "visits": 5874,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 5,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 401,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 13,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.21319343628948867,
+          "brier": 0.11392497343828435,
+          "expected_calibration_error": 0.015458237304608616,
+          "minimum_probability_of_doctor_level": 0.016393441706895828
+        },
+        "pioglitazone": {
+          "accuracy": 93.08755760368663,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 93.08755760368663,
+          "per_level": {
+            "No": {
+              "visits": 5858,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 8,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 418,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 9,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.22002502450429148,
+          "brier": 0.11741588200951576,
+          "expected_calibration_error": 0.018240408366612643,
+          "minimum_probability_of_doctor_level": 0.016393441706895828
+        }
+      },
+      "brier_total": 1.5831726787313798,
+      "cross_entropy_total": 2.8896804383473356,
+      "minimum_probability_of_doctor_level": 0.016393441706895828,
+      "accuracy_unit": "% of val visits; per_level correct_percent = % of the visits at that doctor's level"
+    },
+    "train_laplace": {
+      "per_drug": {
+        "metformin": {
+          "accuracy": 82.45669791832194,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 81.2331161608136,
+          "per_level": {
+            "No": {
+              "visits": 5112,
+              "correct_percent": 99.58920187793427
+            },
+            "Down": {
+              "visits": 32,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 1096,
+              "correct_percent": 8.94160583941606
+            },
+            "Up": {
+              "visits": 53,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.48153902059285014,
+          "brier": 0.26341175505413383,
+          "expected_calibration_error": 0.04914128700330151,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        },
+        "insulin": {
+          "accuracy": 54.60034959478786,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 43.30208167805498,
+          "per_level": {
+            "No": {
+              "visits": 2725,
+              "correct_percent": 95.04587155963303
+            },
+            "Down": {
+              "visits": 863,
+              "correct_percent": 20.74159907300116
+            },
+            "Steady": {
+              "visits": 1825,
+              "correct_percent": 31.232876712328768
+            },
+            "Up": {
+              "visits": 880,
+              "correct_percent": 11.022727272727273
+            }
+          },
+          "cross_entropy": 1.0691162383439108,
+          "brier": 0.5844037086554515,
+          "expected_calibration_error": 0.0321969329250005,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        },
+        "repaglinide": {
+          "accuracy": 98.5539488320356,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 98.5539488320356,
+          "per_level": {
+            "No": {
+              "visits": 6202,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 1,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 85,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 5,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.10835707520222143,
+          "brier": 0.030581175167637614,
+          "expected_calibration_error": 0.04530552520711036,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        },
+        "glimepiride": {
+          "accuracy": 94.12045129508978,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 94.12045129508978,
+          "per_level": {
+            "No": {
+              "visits": 5923,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 14,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 339,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 17,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.23729361064078014,
+          "brier": 0.10275213264204969,
+          "expected_calibration_error": 0.04294637046859734,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        },
+        "glyburide": {
+          "accuracy": 88.32035595105673,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 88.17733990147784,
+          "per_level": {
+            "No": {
+              "visits": 5549,
+              "correct_percent": 99.94593620472158
+            },
+            "Down": {
+              "visits": 36,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 655,
+              "correct_percent": 1.8320610687022902
+            },
+            "Up": {
+              "visits": 53,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.3761564587296167,
+          "brier": 0.18422370300397037,
+          "expected_calibration_error": 0.050720576359701695,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        },
+        "glipizide": {
+          "accuracy": 86.47703797870649,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 86.07977117432067,
+          "per_level": {
+            "No": {
+              "visits": 5417,
+              "correct_percent": 99.92615839025291
+            },
+            "Down": {
+              "visits": 44,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 791,
+              "correct_percent": 3.6662452591656134
+            },
+            "Up": {
+              "visits": 41,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.41362671380792343,
+          "brier": 0.20960469825732003,
+          "expected_calibration_error": 0.0579373837938071,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        },
+        "rosiglitazone": {
+          "accuracy": 93.34180835849357,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 93.34180835849357,
+          "per_level": {
+            "No": {
+              "visits": 5874,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 5,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 401,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 13,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.25725012435509964,
+          "brier": 0.11686139459558807,
+          "expected_calibration_error": 0.04409538797860152,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        },
+        "pioglitazone": {
+          "accuracy": 93.08755760368663,
+          "most_common_train_level": "No",
+          "most_common_level_accuracy": 93.08755760368663,
+          "per_level": {
+            "No": {
+              "visits": 5858,
+              "correct_percent": 100.0
+            },
+            "Down": {
+              "visits": 8,
+              "correct_percent": 0.0
+            },
+            "Steady": {
+              "visits": 418,
+              "correct_percent": 0.0
+            },
+            "Up": {
+              "visits": 9,
+              "correct_percent": 0.0
+            }
+          },
+          "cross_entropy": 0.26266013622338585,
+          "brier": 0.1194644558441526,
+          "expected_calibration_error": 0.05641921526408625,
+          "minimum_probability_of_doctor_level": 0.015384615398943424
+        }
+      },
+      "brier_total": 1.6113030232203038,
+      "cross_entropy_total": 3.205999377895788,
+      "minimum_probability_of_doctor_level": 0.015384615398943424,
+      "accuracy_unit": "% of val visits; per_level correct_percent = % of the visits at that doctor's level"
+    }
+  },
+  "validation_metrics_note": "The val metrics of the main estimate include each visit's own vote among its neighbours, so they are optimistic; settings are compared on the cross-validation table.",
+  "variants": {
+    "main": "own-split neighbours, plain shares (pi_beta(doctor's level) >= 1 / k)",
+    "train_laplace": "train neighbours, Laplace estimate (count + 1) / (k + 4 * 1)"
+  },
+  "settings": {
+    "method": "knn",
+    "neighbour_counts": [
+      21,
+      36,
+      61,
+      103,
+      175,
+      297,
+      504,
+      855,
+      1453,
+      2467
+    ],
+    "distances": [
+      "euclidean",
+      "manhattan"
+    ],
+    "cross_validation_folds": 5,
+    "selection_score": "brier",
+    "query_chunk_size": 1000,
+    "sensitivity_pseudo_count": 1,
+    "calibration_bins": 10
+  },
+  "number_of_levels": 4,
+  "input_sha256": {
+    "data/processed/train/train.csv": "c0691c8947f560b9df25d7c0c60719de87692cb6c74ad51b4dccb4f5b349441e",
+    "data/processed/val/val.csv": "54d9685a17ff23e767f00023b89d894728b6a8a25623405a8034899af5427848",
+    "data/processed/test/test.csv": "4aad86b126a35ddd73129940bb0fe8064e52f5aa13c61956d0b46f15a9d3083e",
+    "data/processed/rewards/rewards.csv": "10962f76a7f1d64d0baba374cc65d78fac10276d5a9bec447a35b44438323984",
+    "data/processed/feature_columns.json": "600c2a017b5926c1630c7770b6ef9fa1f2159173694b6e96cf8f0ce12623dd27"
+  },
+  "transitions_sha256": {
+    "train": "5aff5c81e916893864917beec8d6a17ebbf064ce08a2f31df534be9e19592bb7",
+    "val": "04bb7110b27a026842761b918677bda5b86cf24a3292ba5073b450447d7a0530",
+    "test": "a861ba6b6065c1de9bea371e7630a90825d3f7691e34c2e130b0dad5a9843051"
+  }
+}

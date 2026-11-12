@@ -1,0 +1,67 @@
+# Factored CQL training and validation (Spec S7, revised by S7a and S7c). Decisions: claude/s7_training_evaluation_decisions.md
+transitions_config: configs/transitions.yaml     # where the .npz files and their meta live
+reward_config: configs/reward.yaml               # for TCVR: the Tier-1 rule functions (V3)
+runs_dir: runs                                   # one folder per run + runs_index.csv
+behaviour_policy_dir: models/behaviour_policy    # V4
+
+network:                                         # T1
+  hidden_sizes: [256, 256]
+  number_of_drugs: 8
+  number_of_levels: 4
+
+training:
+  learning_rate: 3.0e-4                          # T7
+  batch_size: 256                                # T7
+  total_steps: 100000                            # T8
+  target_update_rate: 0.005                      # T3 (soft update tau)
+  log_every_steps: 100
+  console_every_steps: 1000
+  evaluate_every_steps: 5000                     # T8
+  checkpoint_every_steps: 5000                   # resume point
+  divergence_consecutive_logs: 5                 # T9
+  patience_evaluations: 10                       # T9
+  device: cpu                                    # cpu | mps; the timing run compares them
+
+grids:                                           # E1 tuning grid
+  cql_alpha: [0.1, 0.5, 0.8, 1.0, 5.0]           # T5
+  tier1_weight: [0.25, 0.5, 0.75]                # T2
+  discount: [0.0, 0.8, 0.95, 0.99]               # T4
+  tuning_seeds: [0, 1, 2, 3, 4]                  # T10
+  final_seeds: [100, 101, 102, 103, 104]         # T10
+
+reward:
+  tier1_scale: 5.0                               # T2: tier1 / 5 in [-1, 0.4]
+  tier2_variant: main                            # tier2_main
+
+evaluation:
+  evaluation_discount: 1.0                       # V2
+  main_estimator: per_horizon_wis                # V1: Doroudi et al. (2018), W_l (Behavior), groups = exact stay length
+  main_epsilon: 0.0131                           # V7
+  epsilon_grid: [0.5, 0.3, 0.2, 0.1, 0.083, 0.05, 0.02, 0.0131, 0.0064, 0.00126, 0.001]   # V7 (revised, S7a)
+  weight_truncation: ionides                     # V8: tau = mean untruncated weight x sqrt(number of patients)
+  last_evaluations_for_score: 10                 # V10
+  seed_bootstrap_resamples: 2000                 # T11: bootstrap over the tuning seeds
+  seed_bootstrap_seed: 0
+  patient_bootstrap_resamples: 2000              # V9: bootstrap over the val patients (chosen settings only)
+  patient_bootstrap_seed: 0
+  save_patient_log_weights: true                 # main eps, every evaluation; needed for the patient bootstrap
+  link_variant_weight: 0.5                       # T12, S2 (must equal unreliable_link_loss_weight in transitions.yaml)
+
+behaviour_policy:                                # V4 (revised, S7a)
+  method: knn
+  neighbour_counts: [21, 36, 61, 103, 175, 297, 504, 855, 1453, 2467]
+  # k_i = round(exp(ln 21 + (i / 7) * (ln(5 * sqrt(n)) - ln 21))), i = 0..9, n = 29,265 train visits
+  # (Sun & Tang 2025, Table 10, i = 0..7; i = 8, 9 added). A test checks this list against the formula.
+  distances: [euclidean, manhattan]
+  cross_validation_folds: 5                      # grouped by patient_nbr
+  selection_score: brier                         # lowest mean Brier score over folds
+  query_chunk_size: 1000                         # queries per neighbour search, to limit memory
+  sensitivity_pseudo_count: 1                    # Laplace estimate for the train-neighbour sensitivity
+  calibration_bins: 10
+
+sampler:                                         # T6 (revised, S7a)
+  rule_firing_share: 0.5
+  admission_type_columns:                        # one-hot state columns; a row with neither is "Unknown"
+    Emergency: admission_type_id__Emergency
+    Elective: admission_type_id__Elective
+  # readmission label from tier2_main, matched to configs/reward.yaml tier2.variants.main divided by its max |value|
