@@ -59,8 +59,8 @@ archive/runs_before_s7c/E1_g0.99_a1_l0.5_rule_firing_half_main_s0/checkpoints/la
 archive/runs_before_s7c/E1_g0.99_a1_l0.5_rule_firing_half_main_s0/plots/recommended_shares.png
 archive/runs_before_s7c/E1_g0.99_a1_l0.5_rule_firing_half_main_s0/plots/training.png
 archive/runs_before_s7c/E1_g0.99_a1_l0.5_rule_firing_half_main_s0/plots/validation.png
-# Training runs (re-create with: python -m scripts.train); reference_values.json, run_lists/ and runs_index.csv stay versioned
-runs/*/
-!runs/run_lists/
+# Training runs (re-create with: python -m scripts.train)
+runs/
+runs_v1/
 # Editor settings
 .vscode/
