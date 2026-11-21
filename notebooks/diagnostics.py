@@ -33,8 +33,17 @@ what to do, and four candidate causes when it does not.
   readmission: unadjusted (chi-square, Cramér's V, risk difference and
   ratio) and adjusted for the state (logistic regression, LR test).
 
+Tree-model check (Spec R5): R4 looks at one variable at a time (Cramér's V)
+and assumes straight-line effects (logistic regression).
+
+- R5 random forest and LightGBM, next to the R4 logistic regression, on two
+  feature sets (A: the encoded state; B: the raw columns), each with and
+  without the actions: ΔAUC from adding the actions, and grouped
+  permutation importance on val.
+
 Every statistic is computed on the train split, except D4 and D7, which
-compare the three splits, and the R4 validation AUC. Each function returns
+compare the three splits, the R4 validation AUC, and R5 (fit on train,
+scored on val; the test split is not read). Each function returns
 its result and writes it to <processed_dir>/diagnostics/<id>_<name>.csv (or
 .json); write_summary collects the key numbers and decision rules into
 SUMMARY.md.
@@ -42,12 +51,15 @@ SUMMARY.md.
 Input: the final splits after Phases 4-6, as written by scripts/preprocess.py
 (data/processed/<name>/<name>.csv). R1-R4 also read the Phase 3 cohort
 (preprocessed_data.csv: raw labs, raw ICD-9 codes) and the reward table
-(rewards/rewards.csv, Spec S5), both restricted to the train patients.
+(rewards/rewards.csv, Spec S5), both restricted to the train patients. R5 also
+reads the raw CSV, to rebuild the cohort rows before feature engineering.
 """
 
 import itertools
 import json
 import warnings
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -56,9 +68,15 @@ import numpy as np
 import pandas as pd
 from scipy.stats import chi2 as chi2_dist
 from scipy.stats import chi2_contingency, norm
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
+from sklearn.model_selection import GroupShuffleSplit
 
+import src.action_space as action_space
+import src.preprocessing.encoding as encoding
+import src.preprocessing.filtering as filtering
+import src.state_space as state_space
 from src.rewards.tier1 import GIVEN, RULE_KIND, _linked, lab_source, rule_signs, rule_state_conditions
 
 # decision-rule thresholds (train_diagnostics_spec.md)
@@ -77,6 +95,23 @@ MIN_DELTA_AUC = 0.01                    # ΔAUC below this and ...
 MIN_DELTA_R2 = 0.005                    # ... Δ McFadden R² below this -> no meaningful adjusted association
 Z95 = 1.96                              # R4c: 95% Wald intervals
 LAB_SOURCES = ["A1C only", "glucose only", "both agree", "CONFLICT"]   # R3, as tier1.lab_source
+
+# tree-model check (Spec R5): fixed, modest settings; a diagnostic, not a tuned predictor
+R5_SEED = 0                             # models, early-stopping hold-out, bootstrap, permutations
+BOOTSTRAP_RESAMPLES = 1000              # patient bootstrap of val
+PERMUTATION_REPEATS = 20                # permutations per variable
+EARLY_STOPPING_HOLDOUT = 0.2            # LightGBM: share of train patients held out (never val)
+EARLY_STOPPING_ROUNDS = 100
+RANDOM_FOREST_SETTINGS = {"n_estimators": 500, "min_samples_leaf": 20, "max_features": "sqrt", "n_jobs": -1}
+LIGHTGBM_SETTINGS = {"n_estimators": 2000, "learning_rate": 0.03, "num_leaves": 31, "min_child_samples": 50}
+LOGISTIC_REGRESSION, RANDOM_FOREST, LIGHTGBM = "logistic regression", "random forest", "LightGBM"
+# the view of a feature set each model is fit on (LightGBM handles pandas 'category' columns itself)
+MODEL_VIEW = {LOGISTIC_REGRESSION: "one-hot", RANDOM_FOREST: "one-hot", LIGHTGBM: "category"}
+STATE_ONLY, STATE_AND_ACTIONS = "state-only", "state + actions"
+# Set B: identifiers, the target, the action summary (leakage rule, thesis §3.4.5) and the pipeline's
+# helper column; diabetesMed and num_medications are dropped by state_space.drop_non_state_columns
+RAW_NON_FEATURE_COLUMNS = ["encounter_id", "patient_nbr", "readmitted", "change", "_raw_visit_index"]
+REFERENCE_ACTION_LEVEL = "No"           # left out of the one-hot action columns, as R4's M1
 
 READMITTED_LEVELS = ["NO", ">30", "<30"]
 CHANGE_LEVELS = ["Down", "Up"]
@@ -872,6 +907,625 @@ def action_variation_and_outcome(train: pd.DataFrame, val: pd.DataFrame, cohort_
     logit.to_csv(out / "R4_adjusted_logit.csv")
     return {"variation": variation, "rates": rates, "association": association, "risk": risk,
             "logit": logit}
+
+
+# --- R5: tree-model check of what predicts readmission (Spec R5) -------------------
+
+@dataclass
+class FeatureView:
+    """
+    One feature set in the form one kind of model reads.
+
+    Attributes
+    ----------
+    train, val : pd.DataFrame
+        Model columns (state and action), same columns in both.
+    variable_columns : dict[str, list[str]]
+        Original variable -> its model columns (several for a one-hot
+        variable, one otherwise), in column order.
+    action_variables : list[str]
+        The variables that are actions; every other variable is state.
+    """
+
+    train: pd.DataFrame
+    val: pd.DataFrame
+    variable_columns: dict[str, list[str]]
+    action_variables: list[str]
+
+    def columns(self, with_actions: bool) -> list[str]:
+        """The model columns of the state variables, plus those of the actions if with_actions."""
+        return [column for variable, columns in self.variable_columns.items()
+                if with_actions or variable not in self.action_variables for column in columns]
+
+    def kind(self, variable: str) -> str:
+        return "action" if variable in self.action_variables else "state"
+
+
+def filtered_cohort(raw: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """
+    The cohort rows before feature engineering, by the pipeline's own functions.
+
+    Steps 1-5 of scripts/preprocess.py, in the same order:
+    filtering.handle_missing_values ('?' -> missing, the configured fills,
+    drop_columns), filtering.add_raw_visit_index,
+    state_space.drop_non_state_columns (diabetesMed, num_medications),
+    action_space.drop_excluded_medications (only the 8 kept drugs remain)
+    and filtering.apply_inclusion_exclusion_criteria. Nothing is written.
+
+    Parameters
+    ----------
+    raw : pd.DataFrame
+        diabetic_data.csv, read as in scripts/preprocess.py
+        (keep_default_na=False, na_values=['?']).
+    cfg : dict
+        Parsed preprocess.yaml.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per cohort visit (all splits), raw column values.
+    """
+    cohort = filtering.handle_missing_values(raw, cfg)
+    cohort = filtering.add_raw_visit_index(cohort)
+    cohort = state_space.drop_non_state_columns(cohort, cfg)
+    cohort = action_space.drop_excluded_medications(cohort, cfg)
+    cohort, _ = filtering.apply_inclusion_exclusion_criteria(cohort, cfg)
+    return cohort
+
+
+def encoded_feature_set(train: pd.DataFrame, val: pd.DataFrame, state_columns: list[str],
+                        cfg: dict) -> tuple[dict[str, FeatureView], pd.DataFrame]:
+    """
+    Feature set A: the encoded state columns, plus the action indicators.
+
+    State-only is R4's M0 (state_columns); state + actions is R4's M1 (the
+    action_<drug>__<level> indicators other than __No added). Every model
+    reads the same columns. A variable is the name before '__' (one-hot
+    columns) or the column itself (scaled and binary columns).
+
+    Parameters
+    ----------
+    train, val : pd.DataFrame
+        Final splits.
+    state_columns : list[str]
+        transitions_meta.json['state_columns'].
+    cfg : dict
+        Parsed preprocess.yaml, with an 'action_space' key.
+
+    Returns
+    -------
+    dict[str, FeatureView]
+        'one-hot' and 'category' -> the same view.
+    pd.DataFrame
+        One row per state column and per action_<drug> column: feature_set,
+        column, variable, kind, type, n_levels (distinct train values),
+        n_model_columns.
+    """
+    action_config = cfg['action_space']
+    variable_columns: dict[str, list[str]] = {}
+    for column in state_columns:
+        variable_columns.setdefault(column.split("__")[0], []).append(column)
+    action_variables = list(action_config['sub_actions'])
+    for action in action_variables:
+        variable_columns[action] = [f"{action}__{level}" for level in action_config['status_levels']
+                                    if level != REFERENCE_ACTION_LEVEL]
+    model_columns = [column for columns in variable_columns.values() for column in columns]
+    view = FeatureView(train[model_columns], val[model_columns], variable_columns, action_variables)
+
+    def column_type(column: str) -> str:
+        if "__" in column:
+            return "one-hot indicator"
+        return "binary flag" if column in cfg['binary_columns'] else "numeric (scaled)"
+
+    rows = [{"feature_set": "A", "column": column, "variable": column.split("__")[0], "kind": "state",
+             "type": column_type(column), "n_levels": train[column].nunique(), "n_model_columns": 1}
+            for column in state_columns]
+    rows += [{"feature_set": "A", "column": action, "variable": action, "kind": "action",
+              "type": f"categorical (one-hot, {REFERENCE_ACTION_LEVEL} = reference)",
+              "n_levels": train[action].nunique(), "n_model_columns": len(variable_columns[action])}
+             for action in action_variables]
+    return {"one-hot": view, "category": view}, pd.DataFrame(rows)
+
+
+def raw_feature_set(cohort: pd.DataFrame, train: pd.DataFrame, val: pd.DataFrame,
+                    cfg: dict) -> tuple[dict[str, FeatureView], pd.DataFrame]:
+    """
+    Feature set B: the raw columns of the train and val visits.
+
+    From filtered_cohort (missing values handled, drop_columns and the
+    excluded drugs dropped, diabetesMed and num_medications dropped), the
+    RAW_NON_FEATURE_COLUMNS are dropped (identifiers, readmitted, change,
+    and _raw_visit_index, a pipeline helper that is not a UCI column). No
+    engineered history feature is added. The 8 kept drug columns (raw
+    levels No / Down / Steady / Up) are the actions; the rest is the state.
+
+    Categorical columns and their fixed levels:
+    - diag_1-diag_3: the pipeline's groups (encoding.group_icd9, the
+      grouping of the state and of src/rewards/diagnoses.py), levels from
+      encoding.get_category_lists;
+    - race, gender, age, A1Cresult, max_glu_serum: levels from
+      encoding.get_category_lists (cfg['categories']);
+    - admission_type_id, admission_source_id, discharge_disposition_id
+      (keys of cfg['grouping_fallback']): the raw codes, as categories
+      (the codes are labels, not quantities), levels = the codes seen in
+      train. The pipeline's grouped labels do not apply to raw codes;
+    - the drugs: cfg['action_space']['status_levels'].
+    A val code not seen in train is missing in the 'category' view and an
+    all-zero row in the 'one-hot' view. Numeric columns are unchanged.
+
+    The 'category' view holds pandas 'category' columns (LightGBM). The
+    'one-hot' view (random forest, logistic regression) has one int8
+    column <column>__<level> per level, every level kept for the state as
+    in the pipeline's encoder; the drugs leave out __No, as R4's M1.
+
+    Parameters
+    ----------
+    cohort : pd.DataFrame
+        Output of filtered_cohort.
+    train, val : pd.DataFrame
+        Final splits (encounter_id, readmitted): the rows and their order.
+    cfg : dict
+        Parsed preprocess.yaml.
+
+    Returns
+    -------
+    dict[str, FeatureView]
+        'one-hot' and 'category' views, rows in train / val order.
+    pd.DataFrame
+        One row per raw column: feature_set, column, variable, kind, type,
+        n_levels (distinct train values), n_model_columns (one-hot view).
+
+    Raises
+    ------
+    KeyError
+        If a split visit is missing from cohort.
+    ValueError
+        If readmitted differs between cohort and a split, a leaking column
+        is left, or a train value is outside its category list.
+    """
+    by_encounter = cohort.set_index("encounter_id")
+    drugs = list(cfg['kept_medications'])
+    code_columns = list(cfg['grouping_fallback'])
+    diag_columns = list(cfg['grouping']['diag_columns'])
+    pipeline_levels = encoding.get_category_lists(cfg)
+
+    raw_splits = {}
+    for name, split in (("train", train), ("val", val)):
+        rows = by_encounter.loc[split['encounter_id'].to_numpy()]
+        if not np.array_equal(rows['readmitted'].astype(str).to_numpy(), split['readmitted'].astype(str).to_numpy()):
+            raise ValueError(f"readmitted differs between the cohort rows and the {name} split.")
+        rows = rows.drop(columns=[c for c in RAW_NON_FEATURE_COLUMNS if c in rows.columns]).reset_index(drop=True)
+        for column in diag_columns:
+            groups = {code: encoding.group_icd9(code) for code in rows[column].unique()}
+            rows[column] = rows[column].map(groups)
+        rows[code_columns] = rows[code_columns].astype(str)
+        raw_splits[name] = rows
+    leaking = set(raw_splits["train"].columns) & {*RAW_NON_FEATURE_COLUMNS, *cfg['drop_non_state']}
+    if leaking:
+        raise ValueError(f"Identifier, target or action-summary columns left in set B: {sorted(leaking)}")
+
+    levels = {column: pipeline_levels[column] for column in raw_splits["train"].columns
+              if column in pipeline_levels and column not in code_columns}
+    levels |= {column: sorted(raw_splits["train"][column].unique(), key=int) for column in code_columns}
+    levels |= {drug: list(cfg['action_space']['status_levels']) for drug in drugs}
+
+    category, onehot, variable_columns = {}, {}, {"category": {}, "one-hot": {}}
+    for name, rows in raw_splits.items():
+        category_frame = rows.copy()
+        onehot_parts = []
+        for column in rows.columns:
+            if column not in levels:                    # numeric, unchanged
+                onehot_parts.append(rows[[column]])
+                variable_columns["one-hot"][column] = [column]
+            else:
+                values = pd.Series(pd.Categorical(rows[column], categories=levels[column]), index=rows.index)
+                if name == "train" and values.isna().any():
+                    outside = sorted(set(rows[column].unique()) - set(levels[column]))
+                    raise ValueError(f"{column} has train values outside {levels[column]}: {outside}")
+                category_frame[column] = values
+                dummies = pd.get_dummies(values, prefix=column, prefix_sep="__", dtype="int8")
+                if column in drugs:
+                    dummies = dummies.drop(columns=f"{column}__{REFERENCE_ACTION_LEVEL}")
+                onehot_parts.append(dummies)
+                variable_columns["one-hot"][column] = list(dummies.columns)
+            variable_columns["category"][column] = [column]
+        category[name], onehot[name] = category_frame, pd.concat(onehot_parts, axis=1)
+
+    views = {"category": FeatureView(category["train"], category["val"], variable_columns["category"], drugs),
+             "one-hot": FeatureView(onehot["train"], onehot["val"], variable_columns["one-hot"], drugs)}
+    table = pd.DataFrame([
+        {"feature_set": "B", "column": column, "variable": column,
+         "kind": "action" if column in drugs else "state",
+         "type": "categorical" if column in levels else "numeric",
+         "n_levels": raw_splits["train"][column].nunique(),
+         "n_model_columns": len(variable_columns["one-hot"][column])}
+        for column in raw_splits["train"].columns])
+    return views, table
+
+
+def _fit_model(model_name: str, features: pd.DataFrame, target: np.ndarray, patients: np.ndarray,
+               seed: int) -> tuple[Callable[[pd.DataFrame], np.ndarray], dict]:
+    """
+    Fit one R5 model on train; return its predict function (P(<30)) and fit notes.
+
+    - logistic regression: unpenalised, max_iter 5000, as R4 (_adjusted_logit).
+    - random forest: RANDOM_FOREST_SETTINGS.
+    - LightGBM: LIGHTGBM_SETTINGS, with early stopping (EARLY_STOPPING_ROUNDS
+      rounds, binary log loss) on a patient-grouped EARLY_STOPPING_HOLDOUT
+      share of train (GroupShuffleSplit, the same patients for every fit);
+      val is never used. The model is the one fit on the remaining train
+      patients, cut at its best iteration. The columns are passed under
+      neutral names (column_<i>): LightGBM rejects names with JSON
+      characters such as '[' (age__[20-30)).
+
+    The notes are 'converged' (logistic regression) and 'trees_used'.
+    """
+    if model_name == LOGISTIC_REGRESSION:
+        # C=inf: unpenalised (see _adjusted_logit for the warning filter)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Setting penalty=None", category=UserWarning)
+            model = LogisticRegression(C=np.inf, max_iter=5000).fit(features, target)
+        return (lambda frame: model.predict_proba(frame)[:, 1]), {"converged": bool(model.n_iter_[0] < model.max_iter)}
+
+    if model_name == RANDOM_FOREST:
+        model = RandomForestClassifier(**RANDOM_FOREST_SETTINGS, random_state=seed).fit(features, target)
+        return (lambda frame: model.predict_proba(frame)[:, 1]), {"trees_used": model.n_estimators}
+
+    if model_name == LIGHTGBM:
+        import lightgbm  # imported here so the other diagnostics run without it
+
+        def neutral(frame: pd.DataFrame) -> pd.DataFrame:
+            return frame.set_axis([f"column_{i}" for i in range(frame.shape[1])], axis=1)
+
+        splitter = GroupShuffleSplit(n_splits=1, test_size=EARLY_STOPPING_HOLDOUT, random_state=seed)
+        fit_rows, stop_rows = next(splitter.split(features, target, groups=patients))
+        model = lightgbm.LGBMClassifier(**LIGHTGBM_SETTINGS, random_state=seed, verbose=-1)
+        model.fit(neutral(features.iloc[fit_rows]), target[fit_rows],
+                  eval_set=[(neutral(features.iloc[stop_rows]), target[stop_rows])],
+                  eval_metric="binary_logloss",
+                  callbacks=[lightgbm.early_stopping(EARLY_STOPPING_ROUNDS, verbose=False)])
+        return (lambda frame: model.predict_proba(neutral(frame))[:, 1]), {"trees_used": int(model.best_iteration_)}
+
+    raise ValueError(f"Unknown model: {model_name!r}")
+
+
+def patient_bootstrap_rows(patients: np.ndarray, n_resamples: int, seed: int) -> list[np.ndarray]:
+    """
+    Row positions of n_resamples patient bootstrap samples.
+
+    Each resample draws as many patients as there are, with replacement,
+    and takes all the visits of each drawn patient (once per draw), so the
+    visits of a patient stay together. Scoring two fits on the same list
+    gives a paired comparison.
+    """
+    patient_rows = list(pd.Series(np.arange(len(patients))).groupby(np.asarray(patients)).indices.values())
+    rng = np.random.default_rng(seed)
+    return [np.concatenate([patient_rows[i] for i in rng.integers(len(patient_rows), size=len(patient_rows))])
+            for _ in range(n_resamples)]
+
+
+def bootstrap_auc(target: np.ndarray, predicted: np.ndarray, resamples: list[np.ndarray]) -> np.ndarray:
+    """AUC of predicted on each resample (row positions, as patient_bootstrap_rows)."""
+    return np.array([roc_auc_score(target[rows], predicted[rows]) for rows in resamples])
+
+
+def _interval_95(values: np.ndarray) -> tuple[float, float]:
+    """Percentile 95% interval of bootstrap values."""
+    low, high = np.percentile(values, [2.5, 97.5])
+    return float(low), float(high)
+
+
+def permute_columns(features: pd.DataFrame, columns: list[str], order: np.ndarray) -> pd.DataFrame:
+    """
+    Copy of features with the rows of columns reordered by order.
+
+    All of columns move together (row i gets the values of row order[i] in
+    each of them), so the one-hot columns of one variable still describe
+    one level per row. The other columns and every dtype are unchanged.
+    """
+    permuted = features.copy()
+    for column in columns:
+        permuted[column] = features[column].iloc[order].set_axis(features.index)
+    return permuted
+
+
+def grouped_permutation_importance(predict: Callable[[pd.DataFrame], np.ndarray], features: pd.DataFrame,
+                                   target: np.ndarray, variable_columns: dict[str, list[str]],
+                                   orders: list[np.ndarray]) -> pd.DataFrame:
+    """
+    Drop in AUC when one variable is permuted, per variable.
+
+    For each variable, its columns are permuted together (permute_columns)
+    once per row order in orders; drop = AUC of features - AUC of the
+    permuted copy.
+
+    Parameters
+    ----------
+    predict : Callable
+        Features -> predicted probability (a fitted model).
+    features : pd.DataFrame
+        Held-out rows, with the columns the model was fit on.
+    target : np.ndarray
+        Their 0/1 outcome.
+    variable_columns : dict[str, list[str]]
+        Variable (or any name for a group of variables) -> its columns.
+    orders : list[np.ndarray]
+        Row orders, one per repeat; the same list for every variable.
+
+    Returns
+    -------
+    pd.DataFrame
+        variable, mean_drop, std_drop (sample standard deviation over the
+        repeats), in variable_columns order.
+    """
+    baseline = roc_auc_score(target, predict(features))
+    rows = []
+    for variable, columns in variable_columns.items():
+        drops = [baseline - roc_auc_score(target, predict(permute_columns(features, columns, order)))
+                 for order in orders]
+        rows.append({"variable": variable, "mean_drop": np.mean(drops),
+                     "std_drop": np.std(drops, ddof=1) if len(drops) > 1 else 0.0})
+    return pd.DataFrame(rows)
+
+
+def compare_state_and_actions(feature_sets: dict[str, dict[str, FeatureView]], target_train: np.ndarray,
+                              target_val: np.ndarray, patients_train: np.ndarray, patients_val: np.ndarray,
+                              models: tuple[str, ...] = (LOGISTIC_REGRESSION, RANDOM_FOREST, LIGHTGBM),
+                              n_resamples: int = BOOTSTRAP_RESAMPLES, n_repeats: int = PERMUTATION_REPEATS,
+                              seed: int = R5_SEED) -> dict[str, pd.DataFrame]:
+    """
+    R5 core: fit each model on each feature set with and without the actions.
+
+    Per model and feature set, two fits on train (_fit_model, on the view
+    MODEL_VIEW gives the model): state-only, and state + actions.
+    - scores: val AUC with a patient bootstrap 95% interval
+      (patient_bootstrap_rows, percentiles), val log loss, and for the
+      state + actions fit ΔAUC = its AUC - the state-only AUC, with the
+      interval of the difference over the same resamples (paired).
+    - importance: for the state + actions fit, grouped permutation
+      importance on val (grouped_permutation_importance), ranked within
+      the model and feature set (1 = largest mean drop).
+    - action_group: the same drop when all the action columns are permuted
+      together (one row order for all of them, so each visit's joint
+      action stays intact).
+    The resamples and the row orders are drawn once and used for every fit.
+
+    Permutation importance on held-out data is used because impurity
+    importance favours variables with many levels. Importance and ΔAUC are
+    association, not causation: sicker patients get more drug changes.
+
+    Parameters
+    ----------
+    feature_sets : dict[str, dict[str, FeatureView]]
+        Feature-set name -> 'one-hot' and 'category' views.
+    target_train, target_val : np.ndarray
+        0/1 outcome (readmitted < 30 days = 1).
+    patients_train, patients_val : np.ndarray
+        Patient of each row (early-stopping hold-out; bootstrap).
+    models : tuple[str, ...]
+        Keys of MODEL_VIEW.
+    n_resamples, n_repeats, seed : int
+        Bootstrap resamples, permutation repeats, and the seed of both and
+        of the models.
+
+    Returns
+    -------
+    dict[str, pd.DataFrame]
+        scores (one row per fit), importance (model, feature_set, variable,
+        kind, mean_drop, std_drop, rank), action_group (model, feature_set,
+        n_action_columns, mean_drop, std_drop).
+    """
+    resamples = patient_bootstrap_rows(patients_val, n_resamples, seed)
+    rng = np.random.default_rng(seed)
+    orders = [rng.permutation(len(target_val)) for _ in range(n_repeats)]
+
+    scores, importance, action_group = [], [], []
+    for set_name, views in feature_sets.items():
+        for model_name in models:
+            view = views[MODEL_VIEW[model_name]]
+            resampled_auc = {}
+            for label, with_actions in ((STATE_ONLY, False), (STATE_AND_ACTIONS, True)):
+                columns = view.columns(with_actions)
+                predict, notes = _fit_model(model_name, view.train[columns], target_train, patients_train, seed)
+                predicted = predict(view.val[columns])
+                resampled_auc[label] = bootstrap_auc(target_val, predicted, resamples)
+                low, high = _interval_95(resampled_auc[label])
+                scores.append({"feature_set": set_name, "model": model_name, "features": label,
+                               "n_model_columns": len(columns), "val_auc": roc_auc_score(target_val, predicted),
+                               "val_auc_low": low, "val_auc_high": high,
+                               "val_log_loss": log_loss(target_val, predicted), **notes})
+            paired = resampled_auc[STATE_AND_ACTIONS] - resampled_auc[STATE_ONLY]
+            low, high = _interval_95(paired)
+            scores[-1] |= {"delta_auc": scores[-1]["val_auc"] - scores[-2]["val_auc"],
+                           "delta_auc_low": low, "delta_auc_high": high}
+
+            # the last fit is state + actions: predict, columns
+            drops = grouped_permutation_importance(predict, view.val[columns], target_val,
+                                                   view.variable_columns, orders)
+            drops.insert(0, "feature_set", set_name)
+            drops.insert(0, "model", model_name)
+            drops.insert(3, "kind", drops["variable"].map(view.kind))
+            drops["rank"] = drops["mean_drop"].rank(ascending=False, method="first").astype(int)
+            importance.append(drops.sort_values("rank"))
+
+            action_columns = [column for variable in view.action_variables
+                              for column in view.variable_columns[variable]]
+            group = grouped_permutation_importance(predict, view.val[columns], target_val,
+                                                   {"all actions": action_columns}, orders).iloc[0]
+            action_group.append({"model": model_name, "feature_set": set_name,
+                                 "n_action_columns": len(action_columns),
+                                 "mean_drop": group["mean_drop"], "std_drop": group["std_drop"]})
+
+    return {"scores": pd.DataFrame(scores), "importance": pd.concat(importance, ignore_index=True),
+            "action_group": pd.DataFrame(action_group)}
+
+
+def _importance_vs_association(association: pd.DataFrame, importance: pd.DataFrame,
+                               action_group: pd.DataFrame) -> pd.DataFrame:
+    """
+    R5 next to R4: one row per table of R4_association.csv, set A only.
+
+    'drug: <name>' -> action_<name>; discharge_disposition_id; 'diag_1
+    group' -> diag_1; 'number_inpatient quartile' -> number_inpatient (R4
+    cut it in quartiles, the models read the scaled count). 'any dose
+    change' and 'joint regimen' are not single variables: they get the
+    drop of all actions permuted together, and no rank.
+    """
+    set_a = importance[importance["feature_set"] == "A"]
+    group_a = action_group[action_group["feature_set"] == "A"].set_index("model")
+    rows = []
+    for table, kind, cramers_v in association[["table", "kind", "cramers_v"]].itertuples(index=False):
+        if table.startswith("drug: "):
+            variable = f"action_{table.removeprefix('drug: ')}"
+        else:
+            variable = {"any dose change": "all actions", "joint regimen": "all actions"}.get(
+                table, table.removesuffix(" group").removesuffix(" quartile"))
+        row = {"table": table, "kind": kind, "cramers_v": cramers_v, "variable": variable}
+        for model_name, prefix in ((RANDOM_FOREST, "random_forest"), (LIGHTGBM, "lightgbm")):
+            if model_name not in set(set_a["model"]):
+                continue
+            if variable == "all actions":
+                row |= {f"{prefix}_rank": np.nan, f"{prefix}_mean_drop": group_a.loc[model_name, "mean_drop"]}
+            else:
+                match = set_a[(set_a["model"] == model_name) & (set_a["variable"] == variable)].iloc[0]
+                row |= {f"{prefix}_rank": match["rank"], f"{prefix}_mean_drop": match["mean_drop"]}
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def tree_model_check(train: pd.DataFrame, val: pd.DataFrame, cohort: pd.DataFrame, state_columns: list[str],
+                     association: pd.DataFrame, cfg: dict) -> dict[str, pd.DataFrame]:
+    """
+    R5: do models with interactions and non-linear effects find the actions?
+
+    R4 found almost no association between the drug actions and
+    readmission, one variable at a time (Cramér's V) and with straight-line
+    effects (logistic regression). R5 repeats the check with a random
+    forest and LightGBM, next to the logistic regression, on two feature
+    sets, each state-only and state + actions (12 fits,
+    compare_state_and_actions):
+    A (encoded_feature_set): the encoded state, as R4's M0 / M1;
+    B (raw_feature_set): the raw columns of the same visits.
+    Fit on the train patients, scored on the val patients; the target is
+    readmitted < 30 days (1) vs the rest (0). The test split is not read.
+
+    Permutation importance on held-out data is used because impurity
+    importance favours variables with many levels. Importance and ΔAUC are
+    association, not causation: sicker patients get more drug changes.
+
+    Parameters
+    ----------
+    train, val : pd.DataFrame
+        Final splits.
+    cohort : pd.DataFrame
+        Output of filtered_cohort.
+    state_columns : list[str]
+        transitions_meta.json['state_columns'].
+    association : pd.DataFrame
+        R4's association table (action_variation_and_outcome).
+    cfg : dict
+        Parsed preprocess.yaml, with 'processed_dir'.
+
+    Returns
+    -------
+    dict[str, pd.DataFrame]
+        splits (visits, patients, <30 share) -> R5_split_summary.csv;
+        feature_sets -> R5_feature_sets.csv;
+        scores -> R5_model_scores.csv;
+        importance -> R5_permutation_importance.csv;
+        action_group -> R5_action_group_importance.csv;
+        vs_r4 -> R5_vs_R4.csv.
+
+    Raises
+    ------
+    ValueError
+        If the patients of a split are not those of <split>_patients.csv.
+    """
+    group_by = cfg['split']['group_by']
+    for name, split in (("train", train), ("val", val)):
+        listed = pd.read_csv(Path(cfg['processed_dir']) / name / f"{name}_patients.csv")[group_by]
+        if set(listed) != set(split[group_by]):
+            raise ValueError(f"The {name} split does not hold exactly the patients of {name}_patients.csv.")
+    target = {name: split['readmitted'].astype(str).eq("<30").to_numpy().astype(int)
+              for name, split in (("train", train), ("val", val))}
+    splits = pd.DataFrame([{"split": name, "visits": len(split), "patients": split[group_by].nunique(),
+                            "lt30": int(target[name].sum()), "share_lt30": target[name].mean()}
+                           for name, split in (("train", train), ("val", val))])
+
+    views_a, table_a = encoded_feature_set(train, val, state_columns, cfg)
+    views_b, table_b = raw_feature_set(cohort, train, val, cfg)
+    result = compare_state_and_actions({"A": views_a, "B": views_b}, target["train"], target["val"],
+                                       train[group_by].to_numpy(), val[group_by].to_numpy())
+    result |= {"splits": splits, "feature_sets": pd.concat([table_a, table_b], ignore_index=True),
+               "vs_r4": _importance_vs_association(association, result["importance"], result["action_group"])}
+
+    out = _out_dir(cfg)
+    for key, file_name in (("splits", "R5_split_summary.csv"), ("feature_sets", "R5_feature_sets.csv"),
+                           ("scores", "R5_model_scores.csv"), ("importance", "R5_permutation_importance.csv"),
+                           ("action_group", "R5_action_group_importance.csv"), ("vs_r4", "R5_vs_R4.csv")):
+        result[key].to_csv(out / file_name, index=False)
+    return result
+
+
+def plot_tree_importance(r5: dict, cfg: dict, model_name: str = LIGHTGBM, top: int = 15) -> plt.Figure:
+    """
+    R5: the top variables by permutation importance of model_name, set A (left) and set B (right).
+
+    Horizontal bars of the mean AUC drop with ± 1 standard deviation,
+    actions in blue and state variables in grey. Under each panel: the
+    rank of every drug action, whether or not it is in the top.
+    """
+    importance = r5["importance"][r5["importance"]["model"] == model_name]
+    set_names = list(importance["feature_set"].unique())
+    fig, axes = plt.subplots(1, len(set_names), figsize=(6.5 * len(set_names), 6.4), squeeze=False)
+    for ax, set_name in zip(axes[0], set_names):
+        ranked = importance[importance["feature_set"] == set_name].sort_values("rank")
+        shown = ranked.head(top).iloc[::-1]
+        ax.barh(shown["variable"], shown["mean_drop"], xerr=shown["std_drop"], capsize=2,
+                color=np.where(shown["kind"] == "action", "#4f81bd", "#a6a6a6"))
+        ax.axvline(0, color="black", lw=0.8)
+        ax.set_xlabel(f"drop in val AUC when permuted (mean ± sd, {PERMUTATION_REPEATS} repeats)")
+        ax.set_title(f"Set {set_name}: top {len(shown)} of {len(ranked)} variables ({model_name})")
+        ax.spines[["top", "right"]].set_visible(False)
+        actions = ranked[ranked["kind"] == "action"]
+        ranks = ", ".join(f"{variable.removeprefix('action_')} {rank}"
+                          for variable, rank in actions[["variable", "rank"]].itertuples(index=False))
+        ax.text(0.5, -0.13, f"Drug-action ranks (of {len(ranked)}): {ranks}", transform=ax.transAxes,
+                ha="center", va="top", fontsize=8, wrap=True)
+    fig.suptitle("R5: actions (blue) vs state variables (grey)", fontsize=11)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.savefig(_out_dir(cfg) / "R5_importance.png", dpi=150)
+    return fig
+
+
+def tree_model_summary_row(r5: dict) -> tuple[str, ...]:
+    """
+    SUMMARY.md row for R5 (append to write_summary's extra_rows).
+
+    Key result: ΔAUC from adding the actions (each model, each set), then
+    per set the best-ranked drug action and the top 3 variables under
+    LightGBM. Rule: every ΔAUC < MIN_DELTA_AUC (R4's threshold) -> the
+    actions add no meaningful predictive value.
+    """
+    scores, importance = r5["scores"], r5["importance"]
+    with_actions = scores[scores["features"] == STATE_AND_ACTIONS]
+    parts = []
+    for set_name, rows in with_actions.groupby("feature_set", sort=False):
+        deltas = ", ".join(f"{model} {delta:+.4f} [{low:+.4f}, {high:+.4f}]" for model, delta, low, high in
+                           rows[["model", "delta_auc", "delta_auc_low", "delta_auc_high"]].itertuples(index=False))
+        ranked = importance[(importance["feature_set"] == set_name) & (importance["model"] == LIGHTGBM)]
+        best_action = ranked[ranked["kind"] == "action"].iloc[0]
+        parts.append(f"set {set_name}: ΔAUC {deltas}; best drug action {best_action['variable']} rank "
+                     f"{best_action['rank']} of {len(ranked)}; top 3 {', '.join(ranked['variable'].head(3))} "
+                     f"({LIGHTGBM})")
+    meaningful = with_actions[with_actions["delta_auc"] >= MIN_DELTA_AUC]
+    return ("R5", "Do tree models find action signal?", "; ".join(parts),
+            f"every ΔAUC < {MIN_DELTA_AUC} (as R4) → \"no meaningful predictive value\"",
+            "Actions add no meaningful predictive value under any model: agrees with R4 (association only)"
+            if meaningful.empty else
+            "ΔAUC ≥ {}: {}; revisit the framing (association only)".format(
+                MIN_DELTA_AUC, ", ".join(f"{m} set {s}" for m, s in
+                                         meaningful[["model", "feature_set"]].itertuples(index=False))))
 
 
 # --- R1-R4 charts (saved next to the tables as .png) -----------------------------

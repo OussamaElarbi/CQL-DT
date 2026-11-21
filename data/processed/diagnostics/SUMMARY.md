@@ -1,4 +1,4 @@
-# Train diagnostics — 2026-11-08, seed 42
+# Train diagnostics — 2026-11-15, seed 42
 
 | ID | Question | Key result | Rule | Suggested decision |
 |----|----------|------------|------|--------------------|
@@ -15,5 +15,6 @@
 | R2 | Where could rules act? | any rule eligible 21,808 (74.5%), fired 7,412 (< 0: 5,123, > 0: 2,928); linked 13,080 (44.7%) | descriptive | "Fence vs signpost" figure |
 | R3 | Which labs drive R07/R17? | A1C/glucose/either measured 14.3%/5.6%/19.8%; R07: A1C only 2,904, glucose only 786, both agree 26, CONFLICT 10; R17: A1C only 812, glucose only 669, both agree 4, CONFLICT 7; any drug given with a lab: 20.9% | descriptive | Report as a limitation (L08) |
 | R4 | Do actions carry outcome signal? | no Up/Down 69.8%; V insulin 0.027 (max per drug), any change 0.024, joint regimen 0.064 vs floor 0.055 (excess 0.032); insulin Up vs other: RD +0.64 pp [-0.75, 2.02], RR 1.03 [0.96, 1.11]; any change vs none: RD +1.30 pp [0.30, 2.30], RR 1.07 [1.02, 1.12]; adjusted ΔAUC -0.0004, ΔR² +0.0012 | V < 0.1 (Cohen 1988, pre-2019) → "negligible association" | Negligible association: supports the non-inferiority framing |
+| R5 | Do tree models find action signal? | set A: ΔAUC logistic regression -0.0004 [-0.0034, +0.0022], random forest +0.0021 [-0.0005, +0.0046], LightGBM +0.0001 [-0.0039, +0.0041]; best drug action action_glimepiride rank 14 of 38; top 3 prev_readmission_window, discharge_disposition_id, number_inpatient (LightGBM); set B: ΔAUC logistic regression +0.0019 [-0.0035, +0.0074], random forest +0.0015 [-0.0037, +0.0065], LightGBM +0.0015 [-0.0052, +0.0078]; best drug action insulin rank 6 of 26; top 3 number_inpatient, discharge_disposition_id, diag_1 (LightGBM) | every ΔAUC < 0.01 (as R4) → "no meaningful predictive value" | Actions add no meaningful predictive value under any model: agrees with R4 (association only) |
 
 The suggested decision is filled in mechanically from the rule. Confirm it; nothing is applied to the data, the config or the pipeline.

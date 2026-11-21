@@ -1,5 +1,5 @@
 """
-Tests for src/training (Spec S7 Part 11, S7a Part 9, S7c Part 6).
+Tests for src/training (Spec S7 Part 11, S7a Part 9, S7c Part 6, S7d Part 5, S7e Part 10, S7e-A Part 5).
 
 Small hand-made arrays (2-3 patients, 2 drugs where possible) for the
 networks, losses, the kNN behaviour policy, the samplers, the importance
@@ -11,6 +11,7 @@ policy are not built).
 import copy
 import json
 import math
+import re
 
 import numpy as np
 import pandas as pd
@@ -30,36 +31,47 @@ from src.training.behaviour_policy import (
     probability_file_name,
 )
 from src.training.evaluation import (
-    PATIENT_LOG_WEIGHTS_KEY,
     agreement_by_drug,
+    doctors_softened_reference_values,
     effective_sample_size,
     estimates_from_log_weights,
     fully_concordant_patients,
     greedy_levels,
+    group_ess_total,
     ionides_truncation,
     load_validation_cohort,
-    patient_bootstrap_indices,
+    off_policy_estimates,
     patient_returns,
     patient_weights,
     per_horizon_wis,
-    per_horizon_wis_of_rows,
-    percentile_interval,
     read_reference_values,
     reference_values_path,
     softened_probabilities,
     stay_lengths,
     tcvr,
+    weight_sums,
     weighted_importance_sampling,
 )
 from src.training.losses import cql_penalty_per_drug, q_of_doctor_action, td_loss, td_target, training_reward
 from src.training.networks import FactoredQNetwork
-from src.training.run_logging import read_patient_log_weights
+from src.training.run_logging import read_runs_index
 from src.training.run_plan import (
-    bootstrap_interval,
-    interquartile_mean,
+    EXPERIMENTS,
+    choose_main,
+    choose_rule_b,
+    cutoff_sweep,
+    frontier_phase,
     make_run_list,
-    patient_bootstrap_phwis,
+    make_run_name,
+    mean_and_sd,
+    pareto_frontier,
+    read_run_list,
+    rule_b_bars,
     select_settings,
+    selected_settings_path,
+    selection_report,
+    setting_table,
+    write_phase_outputs,
 )
 from src.training.sampler import (
     StratifiedRuleFiringSampler,
@@ -69,7 +81,15 @@ from src.training.sampler import (
     make_sampler,
     readmission_labels,
 )
-from src.training.trainer import Progress, is_improvement, load_run_inputs, q_value_bound, train_run
+from src.training.trainer import (
+    Progress,
+    is_improvement,
+    load_run_inputs,
+    normalise_run_settings,
+    q_value_bound,
+    train_run,
+    training_tensors,
+)
 from src.transitions import load_transitions, project_path
 
 LEVELS = ["No", "Down", "Steady", "Up"]
@@ -372,7 +392,10 @@ def test_ionides_truncation_hand_computed():
         (2 + 3) ** 2 / (4 + 9))
     assert estimates['share_of_patients_in_groups_with_ess_below_2'] == pytest.approx(100.0)   # 1, 25/13, 1
     assert estimates['phwis_groups'].startswith("2:1:1.0:1.0000;3:2:")
-    assert np.allclose(np.exp(estimates[PATIENT_LOG_WEIGHTS_KEY]), [1.0, 2.0, 3.0, 53.0])
+    assert estimates['sum_weights'] == pytest.approx(59.0)                  # after the cap: 1 + 2 + 3 + 53
+    assert estimates['sum_squared_weights'] == pytest.approx(1 + 4 + 9 + 53 ** 2)
+    assert estimates['ess'] == pytest.approx(estimates['sum_weights'] ** 2 / estimates['sum_squared_weights'],
+                                             rel=1e-9)
 
 
 def test_ionides_no_overflow():
@@ -401,7 +424,6 @@ def test_phwis_hand_computed():
     assert result['groups'][2]['share'] == pytest.approx(2 / 3) and result['groups'][2]['patients'] == 2
     assert result['phwis'] == pytest.approx(-0.5)
     assert weighted_importance_sampling(np.exp(log_weights), returns) == pytest.approx(-4 / 7)
-    assert per_horizon_wis_of_rows(log_weights[None, :], returns, lengths) == pytest.approx([-0.5])
 
 
 def test_phwis_doctors_equals_mean_return():
@@ -427,8 +449,7 @@ def test_phwis_scale_invariant():
     lengths = np.array([1, 1, 2, 2, 2])
     base = per_horizon_wis(log_weights, returns, lengths)['phwis']
     assert per_horizon_wis(log_weights + 123.4, returns, lengths)['phwis'] == pytest.approx(base)
-    assert per_horizon_wis_of_rows(np.stack([log_weights, log_weights - 50.0]), returns, lengths) == pytest.approx(
-        [base, base])
+    assert per_horizon_wis(log_weights - 50.0, returns, lengths)['phwis'] == pytest.approx(base)
 
 
 def test_phwis_tiny_group_weights():
@@ -451,20 +472,60 @@ def test_stay_lengths_order():
     assert list(returns) == [20.0, 100.0, 3.0]
 
 
-def test_patient_bootstrap_ci():
-    generator = np.random.default_rng(5)
-    patients = 40
-    returns = generator.normal(-1.0, 0.5, size=patients)
-    lengths = np.repeat([1, 2, 3, 9], [20, 12, 7, 1])              # one patient has a 9-visit stay
-    log_weights_per_seed = [generator.normal(0.0, 0.3, size=(3, patients)) for _ in range(5)]
-    resamples = patient_bootstrap_indices(patients, 200, 0)
-    assert np.array_equal(resamples, patient_bootstrap_indices(patients, 200, 0))
-    assert (resamples == 39).any(axis=1).mean() < 1.0            # some resamples miss the 9-visit group
-    iqms = patient_bootstrap_phwis(log_weights_per_seed, returns, lengths, resamples)
-    assert iqms.shape == (200,) and np.isfinite(iqms).all()
-    low, high = percentile_interval(iqms)
-    point = patient_bootstrap_phwis(log_weights_per_seed, returns, lengths, np.arange(patients)[None, :])[0]
-    assert low <= point <= high
+def test_weight_sums_and_ess():
+    """S7e Part 10.7: weights [1, 2, 3, 100] -> sum 106, sum of squares 10,014, ESS 1.122."""
+    sum_weights, sum_squared_weights = weight_sums(np.log([1.0, 2.0, 3.0, 100.0]))
+    assert sum_weights == pytest.approx(106.0) and sum_squared_weights == pytest.approx(10014.0)
+    assert sum_weights ** 2 / sum_squared_weights == pytest.approx(1.122, abs=5e-4)
+    assert sum_weights ** 2 / sum_squared_weights == pytest.approx(effective_sample_size(np.array([1, 2, 3, 100.0])),
+                                                                   rel=1e-12)
+    assert weight_sums(np.array([800.0, 0.0]))[1] == np.inf               # beyond float64: inf, not an error
+
+
+def test_group_ess_hand_example():
+    """S7e-A Part 5.1: [1, 1, 1] in the 2-visit group and [100] in the 10-visit group -> group ESS 3 + 1 = 4, plain
+    ESS 10,609 / 10,003 = 1.06."""
+    weights, lengths = np.array([1.0, 1.0, 1.0, 100.0]), np.array([2, 2, 2, 10])
+    groups = per_horizon_wis(np.log(weights), np.zeros(4), lengths)['groups']
+    assert group_ess_total(groups) == pytest.approx(4.0)
+    assert effective_sample_size(weights) == pytest.approx(10609 / 10003) and round(10609 / 10003, 2) == 1.06
+
+
+def test_group_ess_equal_weights_give_n():
+    """S7e-A Part 5.2: four patients, weights 1, lengths [2, 2, 2, 10] -> group ESS 4 (also through the logging)."""
+    estimates = estimates_from_log_weights(np.zeros(4), np.zeros(4), np.array([2, 2, 2, 10]))
+    assert estimates['group_ess_total'] == pytest.approx(4.0) and estimates['ess'] == pytest.approx(4.0)
+
+
+def test_group_ess_floor_of_one_per_group():
+    """S7e-A Part 5.3 (A4): one patient in each of 3 groups, weights [1, 50, 1000] -> group ESS 3, plain ESS 1.102."""
+    weights, lengths = np.array([1.0, 50.0, 1000.0]), np.array([1, 2, 3])
+    assert group_ess_total(per_horizon_wis(np.log(weights), np.zeros(3), lengths)['groups']) == pytest.approx(3.0)
+    assert effective_sample_size(weights) == pytest.approx(1051 ** 2 / (1 + 2500 + 1_000_000))
+    assert effective_sample_size(weights) == pytest.approx(1.102, abs=5e-4)
+    assert estimates_from_log_weights(np.log(weights), np.zeros(3), lengths)['group_ess_total'] == pytest.approx(3.0)
+
+
+def test_doctors_softened_ratio():
+    """S7e Part 10.8: agent level = doctor's level, so rho = (1 - eps) / pi_beta + eps per drug."""
+    epsilon, behaviour_of_doctor_level = 0.0131, 0.951
+    other = (1 - behaviour_of_doctor_level) / 3
+    behaviour = np.array([[[behaviour_of_doctor_level, other, other, other]]])
+    doctor_levels = np.array([[0]])
+    softened = softened_probabilities(doctor_levels, behaviour, epsilon)
+    log_weights, _ = patient_weights(softened, behaviour, doctor_levels, np.array([1]))
+    assert np.exp(log_weights[0]) == pytest.approx((1 - epsilon) / behaviour_of_doctor_level + epsilon)
+    assert np.exp(log_weights[0]) == pytest.approx(1.0508, abs=5e-5)
+
+    data = _toy_transitions()
+    behaviour = np.full((3, 2, 4), 0.25)
+    reference = doctors_softened_reference_values(data, behaviour, CONFIG)
+    assert set(reference) == {f"eps{epsilon:g}" for epsilon in CONFIG['evaluation']['epsilon_grid']}
+    main = reference[f"eps{CONFIG['evaluation']['main_epsilon']:g}"]
+    assert set(main) == {"phwis", "wis", "ess", "group_ess_total", "sum_weights", "sum_squared_weights",
+                         "truncated_patients"}
+    direct = off_policy_estimates(data['action'], data, behaviour, CONFIG['evaluation']['main_epsilon'], CONFIG)
+    assert main['phwis'] == pytest.approx(direct['phwis']) and main['ess'] == pytest.approx(direct['ess'])
 
 
 def test_greedy_agreement_and_concordance():
@@ -514,64 +575,292 @@ def test_tcvr_counterfactual_action(validation_cohort):
 
 # ---------------------------------------------------------------- selection and run lists
 
-def test_iqm_and_bootstrap():
-    values = [-0.62, -0.58, 0.10, -0.60, -0.61]
-    iqm = interquartile_mean(values)
-    assert iqm == pytest.approx((-0.61 - 0.60 - 0.58) / 3)
-    lower, upper = bootstrap_interval(values, 2000, 0)
-    assert lower <= iqm <= upper
+def test_config_s7e():
+    """S7e Part 10.1."""
+    assert CONFIG['training']['total_steps'] == 150000 and CONFIG['training']['patience_evaluations'] == 15
+    assert CONFIG['grids']['cql_alpha'] == [0.0, 0.1, 0.5, 0.8, 1.0, 2.0, 5.0, 10.0]
+    assert CONFIG['grids']['tuning_seeds'] == [0, 1, 2, 3, 4] and CONFIG['grids']['final_seeds'] == [5, 6, 7, 8, 9]
+    assert "cql_alpha_extension" not in CONFIG['grids']
+    for removed in ("seed_bootstrap_resamples", "patient_bootstrap_resamples", "save_patient_log_weights"):
+        assert removed not in CONFIG['evaluation']
+    assert CONFIG['selection']['minimum_usable_seeds'] == 3 and CONFIG['selection']['ess_cutoff_sweep_step'] == 5
 
 
-def _toy_index(doctors_tcvr):
-    rows = []
-    settings = {                                                    # (alpha, lambda): (phwis, group ess 2, tcvr)
-        (1.0, 0.5): (-0.50, 400.0, doctors_tcvr + 2.0),             # best PHWIS, but more violations than doctors
-        (0.5, 0.5): (-0.70, 1.5, doctors_tcvr - 3.0),               # tiny group ESS: still eligible (no ESS rule)
-        (5.0, 0.25): (-0.80, 500.0, doctors_tcvr - 5.0),
-    }
-    epsilons = CONFIG['evaluation']['epsilon_grid']
-    for (cql_alpha, tier1_weight), (phwis, group_ess, violation_rate) in settings.items():
-        for seed in range(5):
-            rows.append({"run_name": f"E1_a{cql_alpha}_l{tier1_weight}_s{seed}", "experiment": "E1",
-                         "cql_alpha": cql_alpha, "tier1_weight": tier1_weight, "discount": 0.99, "seed": seed,
-                         "sampler": "rule_firing_half", "link_variant": "main", "status": "completed",
-                         "score_main_phwis": phwis + 0.01 * seed, "score_main_wis": phwis - 1.0,
-                         "score_main_ess": 30.0, "score_group_ess_2_visits": group_ess,
-                         "score_group_ess_3_visits": group_ess / 10, "score_tcvr_all_visits": violation_rate,
-                         **{f"score_phwis_eps{epsilon:g}": phwis for epsilon in epsilons},
-                         **{f"score_wis_eps{epsilon:g}": phwis - 1.0 for epsilon in epsilons}})
-    return pd.DataFrame(rows)
-
-
-def test_selection_without_ess_condition():
-    doctors_tcvr = 16.57
-    selection = select_settings(_toy_index(doctors_tcvr), doctors_tcvr, CONFIG)
-    table = selection['table'].set_index(['cql_alpha', 'tier1_weight'])
-    assert not table.loc[(1.0, 0.5), 'eligible']                   # TCVR above the doctors': excluded
-    assert table.loc[(1.0, 0.5), 'iqm_main_phwis'] == table['iqm_main_phwis'].max()
-    assert table.loc[(0.5, 0.5), 'eligible'] and table.loc[(0.5, 0.5), 'iqm_group_ess_2_visits'] == 1.5
-    assert {"ci_seeds_low", "ci_seeds_high", "iqm_main_wis", "iqm_group_ess_3_visits"} <= set(table.columns)
-    chosen = selection['selected']
-    assert len(chosen) == 1
-    assert (chosen.iloc[0]['cql_alpha'], chosen.iloc[0]['tier1_weight']) == (0.5, 0.5)
-
-
-def test_selection_none_eligible():
-    toy_index = _toy_index(16.57)                                   # toy TCVRs from 11.57% to 18.57%
-    assert select_settings(toy_index, 1.0, CONFIG)['selected'].empty
-
-
-def test_run_list_counts():
+def test_e1_run_list_and_no_e1b():
+    """S7e Part 10.2."""
     run_list = make_run_list("E1", CONFIG)
-    assert len(run_list) == 300 and run_list['run_name'].is_unique
+    assert len(run_list) == 480 and run_list['run_name'].is_unique
+    assert set(run_list['seed']) == {0, 1, 2, 3, 4} and list(run_list['seed'][:96]) == [0] * 96
+    assert run_list['run_name'].str.startswith("E1_").all()
+    assert set(run_list['cql_alpha']) == {0.0, 0.1, 0.5, 0.8, 1.0, 2.0, 5.0, 10.0}
+    with pytest.raises(ValueError, match="Unknown experiment"):
+        make_run_list("E1b", CONFIG)
+
+
+def test_mean_and_sample_sd():
+    """S7e Part 10.3: [-0.9, -1.0, -0.95] -> mean -0.95, SD 0.05 (divide by n - 1)."""
+    mean, sd = mean_and_sd([-0.9, -1.0, -0.95])
+    assert mean == pytest.approx(-0.95) and sd == pytest.approx(0.05)
+    assert np.isnan(mean_and_sd([-0.9])[1]) and mean_and_sd([-0.9])[0] == -0.9
+    assert all(np.isnan(value) for value in mean_and_sd([]))
+
+
+def _toy_tuning_rows(experiment, cql_alpha, tier1_weight, phwis, violation_rate, statuses=("completed",) * 5,
+                     ess=30.0, **overrides):
+    epsilons = CONFIG['evaluation']['epsilon_grid']
+    return [{"run_name": f"{experiment}_a{cql_alpha}_l{tier1_weight}_s{seed}", "experiment": experiment,
+             "cql_alpha": cql_alpha, "tier1_weight": tier1_weight, "discount": 0.99, "seed": seed,
+             "sampler": "rule_firing_half", "link_variant": "main", "tier2_variant": "main", "status": status,
+             "score_main_phwis": phwis, "score_main_wis": phwis - 1.0, "score_main_ess": ess,
+             "score_tcvr_all_visits": violation_rate, "score_agreement_all_drugs": 20.0,
+             **{f"score_phwis_eps{epsilon:g}": phwis for epsilon in epsilons},
+             **{f"score_wis_eps{epsilon:g}": phwis - 1.0 for epsilon in epsilons},
+             **{f"score_ess_eps{epsilon:g}": ess for epsilon in epsilons}, **overrides}
+            for seed, status in enumerate(statuses)]
+
+
+MAIN_KEY = f"eps{CONFIG['evaluation']['main_epsilon']:g}"
+DOCTORS = {"tcvr_all_visits": 16.57, "mean_patient_return": -0.9754,
+           "doctors_softened": {MAIN_KEY: {"phwis": -0.9528, "wis": -5.3, "ess": 2.3, "group_ess_total": 20.0,
+                                           "sum_weights": 1.2e18, "sum_squared_weights": 6.5e35,
+                                           "truncated_patients": 1}}}
+
+
+def _abc_index():
+    """Settings A(-0.90, ESS 40), B(-0.95, 60), C(-0.96, 50), all eligible, and an ineligible D (TCVR too high)."""
+    return pd.DataFrame(_toy_tuning_rows("E1", 0.1, 0.5, -0.90, 10.0, ess=40.0)          # A
+                        + _toy_tuning_rows("E1", 0.5, 0.5, -0.95, 10.0, ess=60.0)        # B
+                        + _toy_tuning_rows("E1", 1.0, 0.5, -0.96, 10.0, ess=50.0)        # C
+                        + _toy_tuning_rows("E1", 5.0, 0.5, -0.50, 30.0, ess=90.0))       # D: TCVR > doctors'
+
+
+def test_pareto_frontier():
+    """S7e Part 10.4: A(-0.90, 40), B(-0.95, 60), C(-0.96, 50) -> frontier {A, B}; C is dominated by B."""
+    assert list(pareto_frontier([-0.90, -0.95, -0.96], [40, 60, 50])) == [True, True, False]
+    assert list(pareto_frontier([-0.90, -0.90], [40, 40])) == [True, True]         # equal points: both kept
+    assert list(pareto_frontier([-0.90, np.nan], [40, 60])) == [True, False]
+    table = setting_table(_abc_index(), DOCTORS['tcvr_all_visits'], CONFIG).set_index('cql_alpha')
+    assert list(table['eligible']) == [True, True, True, False]
+    assert list(table['on_frontier']) == [True, True, False, False]                # D is not a candidate
+    assert table.loc[0.1, 'mean_phwis'] == pytest.approx(-0.90) and table.loc[0.1, 'sd_phwis'] == pytest.approx(0)
+
+
+def test_main_rule_and_rule_b():
+    """S7e Part 10.5."""
+    table = setting_table(_abc_index(), DOCTORS['tcvr_all_visits'], CONFIG)
+    assert choose_main(table, 45).iloc[0]['cql_alpha'] == 0.5                     # B
+    assert choose_main(table, 0).iloc[0]['cql_alpha'] == 0.1                      # A
+    assert choose_main(table, 61).empty
+    assert choose_rule_b(table, DOCTORS['mean_patient_return']).iloc[0]['cql_alpha'] == 0.5     # B: highest ESS
+    assert choose_rule_b(table, -0.92).iloc[0]['cql_alpha'] == 0.1                # only A is above -0.92
+
+
+def test_rule_b_two_bars():
+    """S7e-A Part 5.5: observed bar -0.9754 -> B; softened bar -0.92 -> A (only A above)."""
+    reference_values = copy.deepcopy(DOCTORS)
+    reference_values['doctors_softened'][MAIN_KEY]['phwis'] = -0.92
+    assert rule_b_bars(reference_values, CONFIG['evaluation']['main_epsilon']) == {"observed": -0.9754,
+                                                                                    "softened": -0.92}
+    result = select_settings(_abc_index(), reference_values, CONFIG, ess_cutoff=45)
+    assert result['rule_b']['observed'].iloc[0]['cql_alpha'] == 0.5                # B
+    assert result['rule_b']['softened'].iloc[0]['cql_alpha'] == 0.1                # A
+    report = selection_report(result, reference_values, CONFIG, [0.99])
+    assert "Rule B, observed bar (-0.9754), reported only: α 0.5, λ₁ 0.5" in report
+    assert "Rule B, softened bar (-0.9200), reported only: α 0.1, λ₁ 0.5" in report
+
+
+def test_cutoff_sweep():
+    """S7e Part 10.6: one row per cutoff 0, 5, ..., 60; frontier settings only."""
+    table = setting_table(_abc_index(), DOCTORS['tcvr_all_visits'], CONFIG)
+    sweep = cutoff_sweep(table, 5)
+    assert list(sweep['ess_cutoff']) == list(range(0, 65, 5))
+    frontier_alphas = set(table.loc[table['on_frontier'], 'cql_alpha'])
+    assert set(sweep['cql_alpha']) <= frontier_alphas
+    assert set(sweep.loc[sweep['ess_cutoff'] <= 40, 'cql_alpha']) == {0.1}
+    assert set(sweep.loc[sweep['ess_cutoff'] > 40, 'cql_alpha']) == {0.5}
+
+
+def test_selection_ranks_e1_main_runs_only():
+    rows = (_toy_tuning_rows("E1", 1.0, 0.5, -0.80, 14.0)
+            + _toy_tuning_rows("E6", 2.0, 0.25, -0.10, 1.0, tier2_variant="run2")          # never ranked
+            + _toy_tuning_rows("E1", 0.0, 0.25, -0.05, 1.0, link_variant="S2")              # never ranked
+            + _toy_tuning_rows("E3", 0.0, 0.5, -0.05, 1.0, sampler="uniform"))              # never ranked
+    result = select_settings(pd.DataFrame(rows), DOCTORS, CONFIG, ess_cutoff=0)
+    assert list(result['table']['cql_alpha']) == [1.0] and result['selected'].iloc[0]['cql_alpha'] == 1.0
+    assert result['runs_not_finished']['expected'] == 480
+    assert len(result['runs_not_finished']['missing']) == 480       # the toy names are not the real run list
+
+
+def test_phases_write_and_refuse(tmp_path):
+    """S7e Part 10.9: the frontier phase writes no selected_settings.csv; the selection phase refuses a null cutoff
+    and an unfinished E1."""
+    config = copy.deepcopy(CONFIG)
+    config['runs_dir'] = str(tmp_path / "runs")
+    config['selection']['ess_cutoff'] = None
+    index = _abc_index()
+    result = write_phase_outputs("frontier", index, DOCTORS, config)
+    selection_dir = tmp_path / "runs" / "selection"
+    assert not selected_settings_path(config).exists() and 'selected' not in result
+    report = (selection_dir / "frontier_report.md").read_text()
+    assert (selection_dir / "setting_table.csv").exists() and "Set selection.ess_cutoff" in report
+    assert "E1 is not complete" in report and "Pareto frontier" in report
+    with pytest.raises(ValueError, match="ess_cutoff is null"):
+        write_phase_outputs("select", index, DOCTORS, config)
+    config['selection']['ess_cutoff'] = 45
+    with pytest.raises(ValueError, match="E1 is not finished"):
+        write_phase_outputs("select", index, DOCTORS, config)
+    assert not selected_settings_path(config).exists()
+
+
+def _four_chosen_settings():
+    return pd.DataFrame({"discount": [0.0, 0.8, 0.95, 0.99], "cql_alpha": [0.1, 1.0, 5.0, 1.0],
+                         "tier1_weight": [0.5, 0.25, 0.25, 0.25]})
+
+
+def test_run_list_counts_all_experiments():
+    selected = _four_chosen_settings()
+    run_lists = {experiment: make_run_list(experiment, CONFIG, selected) for experiment in EXPERIMENTS}
+    assert {experiment: len(run_list) for experiment, run_list in run_lists.items()} == {
+        "E1": 480, "E2": 20, "E3": 20, "E4": 40, "E5": 20, "E6": 40}
+    all_names = pd.concat(run_lists.values())['run_name']
+    assert len(all_names) == 620 and all_names.is_unique
+    for experiment in ("E2", "E3", "E4", "E5", "E6"):
+        assert set(run_lists[experiment]['seed']) == {5, 6, 7, 8, 9}
+    assert set(run_lists['E3']['sampler']) == {"uniform"}
+    assert set(run_lists['E5']['tier1_weight']) == {0.0}
+    assert set(run_lists['E6']['tier2_variant']) == {"run2", "run3"}
+    for experiment in ("E1", "E2", "E3", "E4", "E5"):
+        assert set(run_lists[experiment]['tier2_variant']) == {"main"}
+    two_discounts = selected[selected['discount'].isin([0.8, 0.99])]             # a discount with no choice
+    assert len(make_run_list("E2", CONFIG, two_discounts)) == 10
+    assert set(make_run_list("E4", CONFIG, two_discounts)['discount']) == {0.8, 0.99}
+
+
+def test_e1_run_names_unchanged():
+    run_list = make_run_list("E1", CONFIG)
+    for row in run_list.itertuples(index=False):
+        expected = (f"E1_g{row.discount:g}_a{row.cql_alpha:g}_l{row.tier1_weight:g}_{row.sampler}_{row.link_variant}"
+                    f"_s{row.seed}")
+        assert row.run_name == expected and "_t2" not in row.run_name
     assert "E1_g0.99_a1_l0.5_rule_firing_half_main_s0" in set(run_list['run_name'])
-    selected = pd.DataFrame({"discount": [0.8, 0.99], "cql_alpha": [0.5, 1.0], "tier1_weight": [0.25, 0.5],
-                             "iqm_main_wis": [-0.9, -0.7]})
-    assert len(make_run_list("E2", CONFIG, selected)) == 10
-    e4 = make_run_list("E4", CONFIG, selected)
-    assert len(e4) == 10 and set(e4['discount']) == {0.99} and set(e4['link_variant']) == {"S2", "S3"}
-    assert set(make_run_list("E5", CONFIG, selected)['tier1_weight']) == {0.0}
-    assert set(make_run_list("E3", CONFIG, selected)['sampler']) == {"uniform"}
+    saved_list_path = project_path(CONFIG['runs_dir']) / "run_lists" / "E1.csv"
+    if saved_list_path.exists():                                    # the list the E1 runs came from
+        assert list(pd.read_csv(saved_list_path)['run_name']) == list(run_list['run_name'])
+
+
+def test_tier2_variant_name_and_default(tmp_path):
+    name = make_run_name("E6", 0.99, 1.0, 0.25, "rule_firing_half", "main", 100, "run2")
+    assert name == "E6_g0.99_a1_l0.25_rule_firing_half_main_t2run2_s100" and "_t2run2_s" in name
+    assert make_run_name("E2", 0.99, 1.0, 0.25, "rule_firing_half", "main", 100, "main") \
+        == "E2_g0.99_a1_l0.25_rule_firing_half_main_s100"
+    old_row = {"run_name": "old", "experiment": "E1", "cql_alpha": 1.0, "tier1_weight": 0.5, "discount": 0.99,
+               "seed": 0, "sampler": "rule_firing_half", "link_variant": "main"}
+    assert normalise_run_settings(old_row)['tier2_variant'] == "main"
+    assert normalise_run_settings({**old_row, "tier2_variant": float("nan")})['tier2_variant'] == "main"
+    assert normalise_run_settings({**old_row, "tier2_variant": "run3"})['tier2_variant'] == "run3"
+    with pytest.raises(ValueError):
+        normalise_run_settings({**old_row, "tier2_variant": "run9"})
+    pd.DataFrame([old_row]).to_csv(tmp_path / "old_list.csv", index=False)       # a run list written before S7d
+    assert read_run_list(tmp_path / "old_list.csv")[0]['tier2_variant'] == "main"
+
+
+def _toy_transitions():
+    """3 visits of 2 patients (stays of 2 and 1 visits), 2 drugs; tier2_main and tier2_run2 differ."""
+    return {
+        "state": np.zeros((3, 4), dtype=np.float32), "next_state": np.zeros((3, 4), dtype=np.float32),
+        "action": np.array([[0, 1], [2, 3], [1, 1]]), "patient_nbr": np.array([7, 7, 9]),
+        "visit_index": np.array([0, 1, 0]),
+        "tier1": np.array([-5.0, 0.0, 2.0], dtype=np.float32),
+        "tier2_main": np.array([1.0, -1.0, 0.5], dtype=np.float32),
+        "tier2_run2": np.array([0.2, -0.4, 1.0], dtype=np.float32),
+        "done": np.array([0.0, 1.0, 1.0], dtype=np.float32),
+        "done_cut_at_link": np.array([0.0, 1.0, 1.0], dtype=np.float32),
+        "link_loss_weight": np.ones(3, dtype=np.float32),
+    }
+
+
+def test_training_reward_uses_run_variant():
+    data = _toy_transitions()
+    settings = {"tier1_weight": 0.25, "link_variant": "main", "tier2_variant": "run2"}
+    rewards = training_tensors(data, settings, CONFIG, torch.device("cpu"))['rewards'].numpy()
+    np.testing.assert_allclose(rewards, 0.25 * data['tier1'] / 5 + 0.75 * data['tier2_run2'], rtol=1e-6)
+    without_variant = {"tier1_weight": 0.25, "link_variant": "main"}             # no tier2_variant: main
+    main_rewards = training_tensors(data, without_variant, CONFIG, torch.device("cpu"))['rewards'].numpy()
+    np.testing.assert_allclose(main_rewards, 0.25 * data['tier1'] / 5 + 0.75 * data['tier2_main'], rtol=1e-6)
+    assert not np.allclose(rewards, main_rewards)
+    with pytest.raises(KeyError):
+        training_tensors(data, {**settings, "tier2_variant": "run3"}, CONFIG, torch.device("cpu"))
+
+    # the evaluation returns still come from tier2_main, whatever the run was trained on
+    assert CONFIG['reward']['tier2_variant'] == "main"
+    behaviour = np.full((3, 2, 4), 0.25)
+    agent_levels = np.array([[0, 1], [2, 0], [1, 1]])               # patient 7 disagrees once, patient 9 agrees
+    estimate = off_policy_estimates(agent_levels, data, behaviour, 0.1, CONFIG)
+    other_run2 = {**data, "tier2_run2": data['tier2_run2'] * 3 - 1}
+    other_main = {**data, "tier2_main": data['tier2_main'] * 3 - 1}
+    assert off_policy_estimates(agent_levels, other_run2, behaviour, 0.1, CONFIG)['wis'] == estimate['wis']
+    assert off_policy_estimates(agent_levels, other_main, behaviour, 0.1, CONFIG)['wis'] != estimate['wis']
+    main_returns = patient_returns(data['tier2_main'], data['patient_nbr'], data['visit_index'], 1.0)
+    log_weights, _ = patient_weights(softened_probabilities(agent_levels, behaviour, 0.1), behaviour,
+                                     data['action'], data['patient_nbr'])
+    weights = np.exp(ionides_truncation(log_weights)[0])
+    assert estimate['wis'] == pytest.approx(weighted_importance_sampling(weights, main_returns))
+
+
+def test_e4_covers_every_discount():
+    e4 = make_run_list("E4", CONFIG, _four_chosen_settings())
+    assert set(e4['discount']) == {0.0, 0.8, 0.95, 0.99}
+    for _, runs in e4.groupby('discount'):
+        assert len(runs) == 10 and set(runs['link_variant']) == {"S2", "S3"}
+        assert all(sorted(link_runs['seed']) == [5, 6, 7, 8, 9]
+                   for _, link_runs in runs.groupby('link_variant'))
+        assert runs['cql_alpha'].nunique() == 1 and runs['tier1_weight'].nunique() == 1
+    chosen_alpha = dict(zip(e4['discount'], e4['cql_alpha']))
+    assert chosen_alpha == {0.0: 0.1, 0.8: 1.0, 0.95: 5.0, 0.99: 1.0}
+
+
+def test_outcome_only_and_report():
+    doctors_tcvr = DOCTORS['tcvr_all_visits']
+    two_usable = ("completed", "stopped_no_improvement", "diverged", "diverged", "diverged")
+    three_usable = ("completed", "completed", "stopped_no_improvement", "diverged", "diverged")
+    rows = (_toy_tuning_rows("E1", 0.1, 0.5, -0.30, doctors_tcvr + 9.0, two_usable)        # best, 2 usable seeds
+            + _toy_tuning_rows("E1", 0.5, 0.5, -0.50, doctors_tcvr + 2.0, three_usable)    # best with >= 3 seeds
+            + _toy_tuning_rows("E1", 1.0, 0.5, -0.70, doctors_tcvr - 3.0)
+            + _toy_tuning_rows("E1", 5.0, 0.5, -0.80, doctors_tcvr - 5.0))
+    index = pd.DataFrame(rows)
+    index.loc[index['cql_alpha'] == 1.0, 'score_main_phwis'] = [-0.6, -0.7, -0.8, -0.7, -0.7]   # SD 0.0707
+    result = select_settings(index, DOCTORS, CONFIG, ess_cutoff=0)
+    table = result['table'].set_index('cql_alpha')
+    assert table['mean_phwis'].idxmax() == 0.1 and table.loc[0.1, 'seeds_used'] == 2
+    assert not table.loc[0.1, 'eligible'] and table.loc[0.1, 'diverged_seeds'] == 3
+    assert table.loc[1.0, 'sd_phwis'] == pytest.approx(np.std([-0.6, -0.7, -0.8, -0.7, -0.7], ddof=1))
+
+    outcome_only, main = result['outcome_only'], result['selected']
+    assert len(outcome_only) == 1 and outcome_only.iloc[0]['cql_alpha'] == 0.5              # TCVR above doctors'
+    assert len(main) == 1 and main.iloc[0]['cql_alpha'] == 1.0
+    assert list(result['too_few_seeds']['cql_alpha']) == [0.1]
+
+    report = selection_report(result, DOCTORS, CONFIG, [0.99])
+    assert "## Main rule vs outcome-only choice" in report and "## Effect of α" in report
+    assert "Rule B, observed bar (-0.9754), reported only: α 1, λ₁ 0.5" in report and "Cutoff sweep" in report
+    assert "group ESS" in report and "Doctors' softened policy" in report
+    assert "-0.7000 ± 0.0707" in report and "Elvira et al. 2022" in report
+    assert "iqm" not in report.lower() and "CI" not in report
+
+
+def test_old_runs_index_loads(tmp_path):
+    old_index = pd.DataFrame(_toy_tuning_rows("E1", 1.0, 0.5, -0.80, 14.0)).drop(columns="tier2_variant")
+    old_index.to_csv(tmp_path / "runs_index.csv", index=False)
+    loaded = read_runs_index(tmp_path / "runs_index.csv")
+    assert set(loaded['tier2_variant']) == {"main"}
+    assert list(loaded.columns)[:9] == ["run_name", "experiment", "cql_alpha", "tier1_weight", "discount", "seed",
+                                        "sampler", "link_variant", "tier2_variant"]
+    pd.testing.assert_frame_equal(loaded.drop(columns="tier2_variant"), pd.read_csv(tmp_path / "runs_index.csv"))
+    result = frontier_phase(old_index, DOCTORS, CONFIG)             # the selection takes the old index as it is
+    assert result['table'].iloc[0]['cql_alpha'] == 1.0 and result['table'].iloc[0]['eligible']
+    saved_index_path = project_path(CONFIG['runs_dir']) / "runs_index.csv"
+    if saved_index_path.exists():
+        assert set(read_runs_index(saved_index_path)['tier2_variant']) <= {"main", "run2", "run3"}
 
 
 def test_best_checkpoint_uses_phwis():
@@ -628,17 +917,13 @@ def test_reference_values_refuse_changed_behaviour_policy(tmp_path):
 
 
 @needs_reference_values
-def test_reference_values_have_phwis():
+def test_reference_values_have_phwis_and_doctors_softened():
     values = read_reference_values(CONFIG)
     assert values['doctors_phwis'] == pytest.approx(values['mean_patient_return'])
-    assert values['doctors_patient_bootstrap_ci']['low'] < values['doctors_phwis'] < \
-        values['doctors_patient_bootstrap_ci']['high']
-    for variant in ("main", "train_laplace"):
-        block = values['doctor_copying_policy'][variant]
-        for epsilon in CONFIG['evaluation']['epsilon_grid']:
-            assert {"phwis", "wis", "ess", "truncated_patients", "group_ess_2_visits", "group_ess_3_visits",
-                    "phwis_groups"} == set(block[f"eps{epsilon:g}"])
-        assert {"fully_concordant_patients", "agreement_all_drugs", "tcvr_all_visits"} <= set(block)
+    assert "doctors_patient_bootstrap_ci" not in values and "clinician_softened" not in values
+    main = values['doctors_softened'][MAIN_KEY]
+    assert main['group_ess_total'] >= len(values['doctors_patients_by_stay_length'])      # floor of 1 per group
+    assert main['ess'] == pytest.approx(main['sum_weights'] ** 2 / main['sum_squared_weights'], rel=1e-9)
 
 
 def _short_run_config(runs_dir):
@@ -685,17 +970,52 @@ def test_resume_reproduces_run(tmp_path):
 
 
 @needs_behaviour_policy
-def test_patient_log_weights_saved_and_resumed(tmp_path):
+def test_weight_sums_logged_and_no_patient_log_weights(tmp_path):
+    """S7e Part 4 and 3.3: sum_weights / sum_squared_weights per epsilon, ESS from them; no .npz file."""
     run_settings = {"run_name": "weights_test", "experiment": "test", "cql_alpha": 1.0, "tier1_weight": 0.5,
                     "discount": 0.99, "seed": 1, "sampler": "uniform", "link_variant": "main"}
     config = _short_run_config(tmp_path / "runs")
-    inputs = load_run_inputs(config)
-    train_run(run_settings, config, inputs, stop_after_step=150)
+    summary = train_run(run_settings, config, load_run_inputs(config))
     run_dir = tmp_path / "runs" / "weights_test"
-    steps, log_weights = read_patient_log_weights(run_dir)
-    assert list(steps) == [150] and log_weights.shape == (1, 2279)
-    train_run(run_settings, config, inputs)
-    steps, log_weights = read_patient_log_weights(run_dir)
-    assert list(steps) == [150, 300] and log_weights.shape == (2, 2279) and np.isfinite(log_weights).all()
+    assert summary['score_main_group_ess_total'] is not None and len(summary['score_group_ess_total']) == 11
+    assert json.loads((run_dir / "run_summary.json").read_text())['score_main_group_ess_total'] \
+        == summary['score_main_group_ess_total']
+    assert not (run_dir / "patient_log_weights_main_epsilon.npz").exists()
     validation_log = pd.read_csv(run_dir / "validation_metrics.csv")
-    assert PATIENT_LOG_WEIGHTS_KEY not in validation_log.columns and list(validation_log['step']) == [150, 300]
+    assert list(validation_log['step']) == [150, 300]
+    for epsilon in CONFIG['evaluation']['epsilon_grid']:
+        key = f"eps{epsilon:g}"
+        from_sums = validation_log[f"sum_weights_{key}"] ** 2 / validation_log[f"sum_squared_weights_{key}"]
+        np.testing.assert_allclose(validation_log[f"ess_{key}"], from_sums, rtol=1e-9)
+        assert validation_log[f"group_ess_total_{key}"].notna().all()                 # S7e-A Part 5.4
+
+
+REMOVED_NAMES = ("interquartile_mean", "bootstrap_interval", "patient_bootstrap_", "doctor_copying",
+                 "PatientLogWeightsLog", "read_patient_log_weights", "PATIENT_LOG_WEIGHTS_KEY",
+                 "per_horizon_wis_of_rows", "percentile_interval", "TUNING_ALPHA_GRIDS", "cql_alpha_extension",
+                 "OUTCOME_ONLY_MINIMUM_SEEDS")
+
+
+NAMBIAR_QUOTATION_PARTS = ("between the SoC and the RL agents", "softening to the SoC policy",
+                           "softening to the SoC")
+
+
+def test_soc_only_inside_the_nambiar_quotation():
+    """S7e-A Part 5.6: "SoC" appears in src/ and scripts/ only inside Nambiar et al.'s quotation."""
+    for folder in ("src", "scripts"):
+        for path in project_path(folder).rglob("*.py"):
+            for number, line in enumerate(path.read_text().splitlines(), start=1):
+                remainder = line
+                for part in NAMBIAR_QUOTATION_PARTS:
+                    remainder = remainder.replace(part, "")
+                assert "SoC" not in remainder, f"{path}:{number}: {line.strip()}"
+                assert "clinician_softened" not in line, f"{path}:{number}"
+
+
+def test_no_module_uses_a_removed_name():
+    """S7e Part 10.11."""
+    pattern = re.compile("|".join(re.escape(name) for name in REMOVED_NAMES))
+    for folder in ("src", "scripts"):
+        for path in project_path(folder).rglob("*.py"):
+            found = pattern.findall(path.read_text())
+            assert not found, f"{path}: {found}"

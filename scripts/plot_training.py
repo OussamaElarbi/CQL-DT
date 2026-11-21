@@ -6,8 +6,10 @@ validation_metrics.csv, saved to runs/<run_name>/plots/:
   bound +-B (B = q_value_bound in run_config.yaml), per-drug Q-value
   margin, gradient norm, training speed;
 - validation.png: PHWIS (with plain WIS as a secondary line, the doctors'
-  and the doctor-copying reference lines) and the 2- and 3-visit group ESS
-  at the main epsilon, TCVR against the doctors' line, agreement;
+  mean return and the doctors' softened policy line) and the plain and
+  group ESS (with the doctors' softened policy's) at the main epsilon,
+  TCVR against the doctors' line,
+  agreement;
 - recommended_shares.png: the distribution of recommended levels per drug,
   agent at one evaluation vs the clinicians (Nambiar et al. 2023, Figure 1).
 
@@ -76,30 +78,31 @@ def plot_validation_metrics(validation_log: pd.DataFrame, reference_values: dict
                             path) -> None:
     main_epsilon = config['evaluation']['main_epsilon']
     main_key = epsilon_key(main_epsilon)
-    doctor_copying = reference_values['doctor_copying_policy']['main'][main_key]
     figure, axes = plt.subplots(2, 2, figsize=(12, 8))
     steps = validation_log['step']
     axes[0, 0].plot(steps, validation_log[f"phwis_{main_key}"], marker="o", label="agent, PHWIS")
     axes[0, 0].plot(steps, validation_log[f"wis_{main_key}"], color="grey", linewidth=0.8,
                     label="plain WIS (length-biased, secondary)")
-    axes[0, 0].axhline(reference_values['doctors_phwis'], color="black", linestyle="--",
-                       label=f"doctors ({reference_values['doctors_phwis']:.4f})")
-    axes[0, 0].axhline(doctor_copying['phwis'], color="black", linestyle=":",
-                       label=f"doctor-copying policy, PHWIS ({doctor_copying['phwis']:.4f})")
+    axes[0, 0].axhline(reference_values['mean_patient_return'], color="black", linestyle="--",
+                       label=f"doctors' mean return ({reference_values['mean_patient_return']:.4f})")
+    softened = reference_values['doctors_softened'][main_key]
+    axes[0, 0].axhline(softened['phwis'], color="tab:orange", linestyle=":",
+                       label=f"doctors' softened policy ({softened['phwis']:.4f})")
     axes[0, 0].set(title=f"Per-horizon WIS of the readmission return (Doroudi et al. 2018), ε = {main_epsilon:g}",
                    ylabel="PHWIS")
     axes[0, 0].legend(fontsize=8)
 
-    weak_share = float(validation_log[f"share_of_patients_in_groups_with_ess_below_2_{main_key}"].iloc[-1])
-    for length, colour in ((2, "tab:blue"), (3, "tab:orange")):
-        axes[0, 1].plot(steps, validation_log[f"group_ess_{length}_visits_{main_key}"], marker="o", color=colour,
-                        label=f"agent, {length}-visit group")
-        axes[0, 1].axhline(doctor_copying[f"group_ess_{length}_visits"], color=colour, linestyle=":",
-                           label=f"doctor-copying policy, {length}-visit group "
-                                 f"({doctor_copying[f'group_ess_{length}_visits']:.1f})")
-    axes[0, 1].set(title=f"ESS of the 2- and 3-visit groups, ε = {main_epsilon:g}\n"
-                         f"patients in groups with ESS < 2 at the last evaluation: {weak_share:.1f}%",
-                   ylabel="group ESS (patients)")
+    axes[0, 1].plot(steps, validation_log[f"ess_{main_key}"], marker="o", color="tab:blue", label="agent, plain ESS")
+    axes[0, 1].axhline(softened['ess'], color="tab:blue", linestyle=":",
+                       label=f"doctors' softened policy, plain ESS ({softened['ess']:.1f})")
+    group_column = f"group_ess_total_{main_key}"
+    if group_column in validation_log:
+        axes[0, 1].plot(steps, validation_log[group_column], marker="s", color="tab:green",
+                        label="agent, group ESS (reported only)")
+    axes[0, 1].axhline(softened['group_ess_total'], color="tab:green", linestyle=":",
+                       label=f"doctors' softened policy, group ESS ({softened['group_ess_total']:.1f})")
+    axes[0, 1].set(title=f"Plain ESS = (Σw)² / Σw² over all val patients and group ESS = Σ_l ESS_l, "
+                         f"ε = {main_epsilon:g}", ylabel="ESS (patients)")
     axes[0, 1].legend(fontsize=8)
 
     axes[1, 0].plot(steps, validation_log['tcvr_all_visits'], marker="o", label="agent, all visits")

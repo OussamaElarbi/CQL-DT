@@ -1,0 +1,176 @@
+feature_set,column,variable,kind,type,n_levels,n_model_columns
+A,race__Caucasian,race,state,one-hot indicator,2,1
+A,race__AfricanAmerican,race,state,one-hot indicator,2,1
+A,race__Hispanic,race,state,one-hot indicator,2,1
+A,race__Asian,race,state,one-hot indicator,2,1
+A,race__Other,race,state,one-hot indicator,2,1
+A,race__Unknown,race,state,one-hot indicator,2,1
+A,gender__Female,gender,state,one-hot indicator,2,1
+A,gender__Male,gender,state,one-hot indicator,2,1
+A,age__[20-30),age,state,one-hot indicator,2,1
+A,age__[30-40),age,state,one-hot indicator,2,1
+A,age__[40-50),age,state,one-hot indicator,2,1
+A,age__[50-60),age,state,one-hot indicator,2,1
+A,age__[60-70),age,state,one-hot indicator,2,1
+A,age__[70-80),age,state,one-hot indicator,2,1
+A,age__[80-90),age,state,one-hot indicator,2,1
+A,age__[90-100),age,state,one-hot indicator,2,1
+A,admission_type_id__Emergency,admission_type_id,state,one-hot indicator,2,1
+A,admission_type_id__Elective,admission_type_id,state,one-hot indicator,2,1
+A,admission_type_id__Unknown,admission_type_id,state,one-hot indicator,2,1
+A,admission_source_id__EmergencyRoom,admission_source_id,state,one-hot indicator,2,1
+A,admission_source_id__Referral,admission_source_id,state,one-hot indicator,2,1
+A,admission_source_id__Transfer,admission_source_id,state,one-hot indicator,2,1
+A,admission_source_id__Unknown,admission_source_id,state,one-hot indicator,2,1
+A,discharge_disposition_id__Home,discharge_disposition_id,state,one-hot indicator,2,1
+A,discharge_disposition_id__HomeWithServices,discharge_disposition_id,state,one-hot indicator,2,1
+A,discharge_disposition_id__Institutional,discharge_disposition_id,state,one-hot indicator,2,1
+A,discharge_disposition_id__AcuteTransfer,discharge_disposition_id,state,one-hot indicator,2,1
+A,discharge_disposition_id__LeftAMA,discharge_disposition_id,state,one-hot indicator,2,1
+A,discharge_disposition_id__Unknown,discharge_disposition_id,state,one-hot indicator,2,1
+A,diag_1__HeartFailure,diag_1,state,one-hot indicator,2,1
+A,diag_1__RenalFailure,diag_1,state,one-hot indicator,2,1
+A,diag_1__COPD,diag_1,state,one-hot indicator,2,1
+A,diag_1__Septicaemia,diag_1,state,one-hot indicator,2,1
+A,diag_1__Circulatory,diag_1,state,one-hot indicator,2,1
+A,diag_1__Respiratory,diag_1,state,one-hot indicator,2,1
+A,diag_1__Digestive,diag_1,state,one-hot indicator,2,1
+A,diag_1__Diabetes,diag_1,state,one-hot indicator,2,1
+A,diag_1__Injury,diag_1,state,one-hot indicator,2,1
+A,diag_1__Musculoskeletal,diag_1,state,one-hot indicator,2,1
+A,diag_1__Genitourinary,diag_1,state,one-hot indicator,2,1
+A,diag_1__Neoplasms,diag_1,state,one-hot indicator,2,1
+A,diag_1__Other,diag_1,state,one-hot indicator,2,1
+A,diag_1__Unknown,diag_1,state,one-hot indicator,2,1
+A,diag_2__HeartFailure,diag_2,state,one-hot indicator,2,1
+A,diag_2__RenalFailure,diag_2,state,one-hot indicator,2,1
+A,diag_2__COPD,diag_2,state,one-hot indicator,2,1
+A,diag_2__Septicaemia,diag_2,state,one-hot indicator,2,1
+A,diag_2__Circulatory,diag_2,state,one-hot indicator,2,1
+A,diag_2__Respiratory,diag_2,state,one-hot indicator,2,1
+A,diag_2__Digestive,diag_2,state,one-hot indicator,2,1
+A,diag_2__Diabetes,diag_2,state,one-hot indicator,2,1
+A,diag_2__Injury,diag_2,state,one-hot indicator,2,1
+A,diag_2__Musculoskeletal,diag_2,state,one-hot indicator,2,1
+A,diag_2__Genitourinary,diag_2,state,one-hot indicator,2,1
+A,diag_2__Neoplasms,diag_2,state,one-hot indicator,2,1
+A,diag_2__Other,diag_2,state,one-hot indicator,2,1
+A,diag_2__Unknown,diag_2,state,one-hot indicator,2,1
+A,diag_3__HeartFailure,diag_3,state,one-hot indicator,2,1
+A,diag_3__RenalFailure,diag_3,state,one-hot indicator,2,1
+A,diag_3__COPD,diag_3,state,one-hot indicator,2,1
+A,diag_3__Septicaemia,diag_3,state,one-hot indicator,2,1
+A,diag_3__Circulatory,diag_3,state,one-hot indicator,2,1
+A,diag_3__Respiratory,diag_3,state,one-hot indicator,2,1
+A,diag_3__Digestive,diag_3,state,one-hot indicator,2,1
+A,diag_3__Diabetes,diag_3,state,one-hot indicator,2,1
+A,diag_3__Injury,diag_3,state,one-hot indicator,2,1
+A,diag_3__Musculoskeletal,diag_3,state,one-hot indicator,2,1
+A,diag_3__Genitourinary,diag_3,state,one-hot indicator,2,1
+A,diag_3__Neoplasms,diag_3,state,one-hot indicator,2,1
+A,diag_3__Other,diag_3,state,one-hot indicator,2,1
+A,diag_3__Unknown,diag_3,state,one-hot indicator,2,1
+A,A1Cresult__None,A1Cresult,state,one-hot indicator,2,1
+A,A1Cresult__Norm,A1Cresult,state,one-hot indicator,2,1
+A,A1Cresult__>7,A1Cresult,state,one-hot indicator,2,1
+A,A1Cresult__>8,A1Cresult,state,one-hot indicator,2,1
+A,max_glu_serum__None,max_glu_serum,state,one-hot indicator,2,1
+A,max_glu_serum__Norm,max_glu_serum,state,one-hot indicator,2,1
+A,max_glu_serum__>200,max_glu_serum,state,one-hot indicator,2,1
+A,max_glu_serum__>300,max_glu_serum,state,one-hot indicator,2,1
+A,prev_readmission_window__NoPriorHistory,prev_readmission_window,state,one-hot indicator,2,1
+A,prev_readmission_window__Within30,prev_readmission_window,state,one-hot indicator,2,1
+A,prev_readmission_window__After30,prev_readmission_window,state,one-hot indicator,2,1
+A,prev_readmission_window__Unknown,prev_readmission_window,state,one-hot indicator,2,1
+A,prev_action_metformin__NoPriorHistory,prev_action_metformin,state,one-hot indicator,2,1
+A,prev_action_metformin__No,prev_action_metformin,state,one-hot indicator,2,1
+A,prev_action_metformin__Down,prev_action_metformin,state,one-hot indicator,2,1
+A,prev_action_metformin__Steady,prev_action_metformin,state,one-hot indicator,2,1
+A,prev_action_metformin__Up,prev_action_metformin,state,one-hot indicator,2,1
+A,prev_action_metformin__Unknown,prev_action_metformin,state,one-hot indicator,2,1
+A,prev_action_insulin__NoPriorHistory,prev_action_insulin,state,one-hot indicator,2,1
+A,prev_action_insulin__No,prev_action_insulin,state,one-hot indicator,2,1
+A,prev_action_insulin__Down,prev_action_insulin,state,one-hot indicator,2,1
+A,prev_action_insulin__Steady,prev_action_insulin,state,one-hot indicator,2,1
+A,prev_action_insulin__Up,prev_action_insulin,state,one-hot indicator,2,1
+A,prev_action_insulin__Unknown,prev_action_insulin,state,one-hot indicator,2,1
+A,prev_action_repaglinide__NoPriorHistory,prev_action_repaglinide,state,one-hot indicator,2,1
+A,prev_action_repaglinide__No,prev_action_repaglinide,state,one-hot indicator,2,1
+A,prev_action_repaglinide__Down,prev_action_repaglinide,state,one-hot indicator,2,1
+A,prev_action_repaglinide__Steady,prev_action_repaglinide,state,one-hot indicator,2,1
+A,prev_action_repaglinide__Up,prev_action_repaglinide,state,one-hot indicator,2,1
+A,prev_action_repaglinide__Unknown,prev_action_repaglinide,state,one-hot indicator,2,1
+A,prev_action_glimepiride__NoPriorHistory,prev_action_glimepiride,state,one-hot indicator,2,1
+A,prev_action_glimepiride__No,prev_action_glimepiride,state,one-hot indicator,2,1
+A,prev_action_glimepiride__Down,prev_action_glimepiride,state,one-hot indicator,2,1
+A,prev_action_glimepiride__Steady,prev_action_glimepiride,state,one-hot indicator,2,1
+A,prev_action_glimepiride__Up,prev_action_glimepiride,state,one-hot indicator,2,1
+A,prev_action_glimepiride__Unknown,prev_action_glimepiride,state,one-hot indicator,2,1
+A,prev_action_glyburide__NoPriorHistory,prev_action_glyburide,state,one-hot indicator,2,1
+A,prev_action_glyburide__No,prev_action_glyburide,state,one-hot indicator,2,1
+A,prev_action_glyburide__Down,prev_action_glyburide,state,one-hot indicator,2,1
+A,prev_action_glyburide__Steady,prev_action_glyburide,state,one-hot indicator,2,1
+A,prev_action_glyburide__Up,prev_action_glyburide,state,one-hot indicator,2,1
+A,prev_action_glyburide__Unknown,prev_action_glyburide,state,one-hot indicator,2,1
+A,prev_action_glipizide__NoPriorHistory,prev_action_glipizide,state,one-hot indicator,2,1
+A,prev_action_glipizide__No,prev_action_glipizide,state,one-hot indicator,2,1
+A,prev_action_glipizide__Down,prev_action_glipizide,state,one-hot indicator,2,1
+A,prev_action_glipizide__Steady,prev_action_glipizide,state,one-hot indicator,2,1
+A,prev_action_glipizide__Up,prev_action_glipizide,state,one-hot indicator,2,1
+A,prev_action_glipizide__Unknown,prev_action_glipizide,state,one-hot indicator,2,1
+A,prev_action_rosiglitazone__NoPriorHistory,prev_action_rosiglitazone,state,one-hot indicator,2,1
+A,prev_action_rosiglitazone__No,prev_action_rosiglitazone,state,one-hot indicator,2,1
+A,prev_action_rosiglitazone__Down,prev_action_rosiglitazone,state,one-hot indicator,2,1
+A,prev_action_rosiglitazone__Steady,prev_action_rosiglitazone,state,one-hot indicator,2,1
+A,prev_action_rosiglitazone__Up,prev_action_rosiglitazone,state,one-hot indicator,2,1
+A,prev_action_rosiglitazone__Unknown,prev_action_rosiglitazone,state,one-hot indicator,2,1
+A,prev_action_pioglitazone__NoPriorHistory,prev_action_pioglitazone,state,one-hot indicator,2,1
+A,prev_action_pioglitazone__No,prev_action_pioglitazone,state,one-hot indicator,2,1
+A,prev_action_pioglitazone__Down,prev_action_pioglitazone,state,one-hot indicator,2,1
+A,prev_action_pioglitazone__Steady,prev_action_pioglitazone,state,one-hot indicator,2,1
+A,prev_action_pioglitazone__Up,prev_action_pioglitazone,state,one-hot indicator,2,1
+A,prev_action_pioglitazone__Unknown,prev_action_pioglitazone,state,one-hot indicator,2,1
+A,time_in_hospital,time_in_hospital,state,numeric (scaled),14,1
+A,num_lab_procedures,num_lab_procedures,state,numeric (scaled),108,1
+A,num_procedures,num_procedures,state,numeric (scaled),7,1
+A,number_outpatient,number_outpatient,state,numeric (scaled),33,1
+A,number_emergency,number_emergency,state,numeric (scaled),21,1
+A,number_inpatient,number_inpatient,state,numeric (scaled),17,1
+A,number_diagnoses,number_diagnoses,state,numeric (scaled),16,1
+A,rolling_avg_time_in_hospital,rolling_avg_time_in_hospital,state,numeric (scaled),50,1
+A,missing_data_flag,missing_data_flag,state,binary flag,2,1
+A,regimen_change_flag,regimen_change_flag,state,binary flag,2,1
+A,action_metformin,action_metformin,action,"categorical (one-hot, No = reference)",4,3
+A,action_insulin,action_insulin,action,"categorical (one-hot, No = reference)",4,3
+A,action_repaglinide,action_repaglinide,action,"categorical (one-hot, No = reference)",4,3
+A,action_glimepiride,action_glimepiride,action,"categorical (one-hot, No = reference)",4,3
+A,action_glyburide,action_glyburide,action,"categorical (one-hot, No = reference)",4,3
+A,action_glipizide,action_glipizide,action,"categorical (one-hot, No = reference)",4,3
+A,action_rosiglitazone,action_rosiglitazone,action,"categorical (one-hot, No = reference)",4,3
+A,action_pioglitazone,action_pioglitazone,action,"categorical (one-hot, No = reference)",4,3
+B,race,race,state,categorical,6,6
+B,gender,gender,state,categorical,2,2
+B,age,age,state,categorical,8,8
+B,admission_type_id,admission_type_id,state,categorical,7,7
+B,discharge_disposition_id,discharge_disposition_id,state,categorical,19,19
+B,admission_source_id,admission_source_id,state,categorical,13,13
+B,time_in_hospital,time_in_hospital,state,numeric,14,1
+B,num_lab_procedures,num_lab_procedures,state,numeric,108,1
+B,num_procedures,num_procedures,state,numeric,7,1
+B,number_outpatient,number_outpatient,state,numeric,33,1
+B,number_emergency,number_emergency,state,numeric,21,1
+B,number_inpatient,number_inpatient,state,numeric,17,1
+B,diag_1,diag_1,state,categorical,14,14
+B,diag_2,diag_2,state,categorical,14,14
+B,diag_3,diag_3,state,categorical,14,14
+B,number_diagnoses,number_diagnoses,state,numeric,16,1
+B,max_glu_serum,max_glu_serum,state,categorical,4,4
+B,A1Cresult,A1Cresult,state,categorical,4,4
+B,metformin,metformin,action,categorical,4,3
+B,repaglinide,repaglinide,action,categorical,4,3
+B,glimepiride,glimepiride,action,categorical,4,3
+B,glipizide,glipizide,action,categorical,4,3
+B,glyburide,glyburide,action,categorical,4,3
+B,pioglitazone,pioglitazone,action,categorical,4,3
+B,rosiglitazone,rosiglitazone,action,categorical,4,3
+B,insulin,insulin,action,categorical,4,3

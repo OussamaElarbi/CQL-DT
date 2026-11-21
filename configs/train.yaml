@@ -1,4 +1,4 @@
-# Factored CQL training and validation (Spec S7, revised by S7a and S7c). Decisions: claude/s7_training_evaluation_decisions.md
+# Factored CQL training and validation (Spec S7, revised by S7a, S7c and S7e). Decisions: claude/s7_training_evaluation_decisions.md
 transitions_config: configs/transitions.yaml     # where the .npz files and their meta live
 reward_config: configs/reward.yaml               # for TCVR: the Tier-1 rule functions (V3)
 runs_dir: runs                                   # one folder per run + runs_index.csv
@@ -12,22 +12,23 @@ network:                                         # T1
 training:
   learning_rate: 3.0e-4                          # T7
   batch_size: 256                                # T7
-  total_steps: 100000                            # T8
+  total_steps: 150000                            # T8 (revised, S7e)
   target_update_rate: 0.005                      # T3 (soft update tau)
   log_every_steps: 100
   console_every_steps: 1000
   evaluate_every_steps: 5000                     # T8
   checkpoint_every_steps: 5000                   # resume point
   divergence_consecutive_logs: 5                 # T9
-  patience_evaluations: 10                       # T9
+  patience_evaluations: 15                       # T9 (revised, S7e)
   device: cpu                                    # cpu | mps; the timing run compares them
 
 grids:                                           # E1 tuning grid
-  cql_alpha: [0.1, 0.5, 0.8, 1.0, 5.0]           # T5
+  cql_alpha: [0.0, 0.1, 0.5, 0.8, 1.0, 2.0, 5.0, 10.0]   # T5 (revised, S7e): E1 and E1b merged
   tier1_weight: [0.25, 0.5, 0.75]                # T2
   discount: [0.0, 0.8, 0.95, 0.99]               # T4
+  tier2_training_variants: [run2, run3]          # E6: Tier-2 scores used for TRAINING only
   tuning_seeds: [0, 1, 2, 3, 4]                  # T10
-  final_seeds: [100, 101, 102, 103, 104]         # T10
+  final_seeds: [5, 6, 7, 8, 9]                   # T10 (revised, S7e): new seeds after selection
 
 reward:
   tier1_scale: 5.0                               # T2: tier1 / 5 in [-1, 0.4]
@@ -39,12 +40,8 @@ evaluation:
   main_epsilon: 0.0131                           # V7
   epsilon_grid: [0.5, 0.3, 0.2, 0.1, 0.083, 0.05, 0.02, 0.0131, 0.0064, 0.00126, 0.001]   # V7 (revised, S7a)
   weight_truncation: ionides                     # V8: tau = mean untruncated weight x sqrt(number of patients)
-  last_evaluations_for_score: 10                 # V10
-  seed_bootstrap_resamples: 2000                 # T11: bootstrap over the tuning seeds
-  seed_bootstrap_seed: 0
-  patient_bootstrap_resamples: 2000              # V9: bootstrap over the val patients (chosen settings only)
-  patient_bootstrap_seed: 0
-  save_patient_log_weights: true                 # main eps, every evaluation; needed for the patient bootstrap
+  last_evaluations_for_score: 10                 # V10 (Hong et al. 2023b)
+  log_weight_sums: true                          # R-D20: sum_weights_eps<e> and sum_squared_weights_eps<e>
   link_variant_weight: 0.5                       # T12, S2 (must equal unreliable_link_loss_weight in transitions.yaml)
 
 behaviour_policy:                                # V4 (revised, S7a)
@@ -65,3 +62,8 @@ sampler:                                         # T6 (revised, S7a)
     Emergency: admission_type_id__Emergency
     Elective: admission_type_id__Elective
   # readmission label from tier2_main, matched to configs/reward.yaml tier2.variants.main divided by its max |value|
+
+selection:                                       # S7e (R-D7 to R-D10)
+  minimum_usable_seeds: 3                        # a setting needs this many completed / stopped seeds
+  ess_cutoff: null                               # set by hand after the frontier plots (R-D8); null = frontier phase only
+  ess_cutoff_sweep_step: 5                       # sweep 0, 5, 10, ... up to the largest mean ESS of eligible settings

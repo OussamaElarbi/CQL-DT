@@ -9,8 +9,8 @@ Training entry point (Spec S7 Part 9.4).
 run_summary.json is final is skipped, an unfinished one resumes from its
 checkpoints/latest.pt. Stopping by hand (Ctrl-C) and rerunning the same
 command continues from the last checkpoint. runs/reference_values.json (the
-doctors' and the doctor-copying val values) is written first if missing or
-stale.
+doctors' val values and the doctors' softened policy, S7e-A) is written
+first if missing or stale.
 
 --timing-steps N trains one E1 setting (alpha 1, lambda 0.5, gamma 0.99,
 seed 0) for N steps plus one evaluation on each device (cpu, and mps if
@@ -32,30 +32,20 @@ def ensure_reference_values(config, inputs) -> dict:
     try:
         return read_reference_values(config)
     except (FileNotFoundError, ValueError):
-        probabilities = {"main": inputs.behaviour_probabilities,
-                         "train_laplace": inputs.behaviour_probabilities_train_laplace}
-        return write_reference_values(config, inputs.validation_data, probabilities, inputs.cohort_rows,
+        return write_reference_values(config, inputs.validation_data, {"main": inputs.behaviour_probabilities},
+                                      inputs.cohort_rows,
                                       inputs.rule_settings, inputs.train_data)
 
 
 def print_reference_values(reference_values: dict, config: dict) -> None:
-    """The doctors' values and the doctor-copying policy (both pi_beta variants) at the main epsilon (V12)."""
+    """The doctors' val values (mean return, TCVR) and the doctors' softened policy at the main epsilon."""
     main_epsilon = config['evaluation']['main_epsilon']
-    main_key = epsilon_key(main_epsilon)
-    doctors_phwis = reference_values['doctors_phwis']
-    doctors_ci = reference_values['doctors_patient_bootstrap_ci']
-    print(f"Doctors (val): mean return {reference_values['mean_patient_return']:.4f}, PHWIS {doctors_phwis:.4f} "
-          f"(patient bootstrap 95% CI [{doctors_ci['low']:.4f}, {doctors_ci['high']:.4f}]), "
-          f"plain WIS {reference_values['doctors_wis']:.4f}, ESS {reference_values['doctors_ess']:.1f}, "
+    softened = reference_values['doctors_softened'][epsilon_key(main_epsilon)]
+    print(f"Doctors (val): mean return {reference_values['mean_patient_return']:.4f}, "
           f"TCVR {reference_values['tcvr_all_visits']:.2f}%")
-    for variant, values in reference_values['doctor_copying_policy'].items():
-        at_main = values[main_key]
-        print(f"Doctor-copying policy ({variant} pi_beta, eps {main_epsilon:g}): PHWIS {at_main['phwis']:.4f} "
-              f"(gap to doctors {at_main['phwis'] - doctors_phwis:+.4f}), plain WIS {at_main['wis']:.4f}, "
-              f"ESS {at_main['ess']:.1f}, group ESS 2/3 visits {at_main['group_ess_2_visits']:.1f}/"
-              f"{at_main['group_ess_3_visits']:.1f}, truncated patients {at_main['truncated_patients']}, "
-              f"fully concordant patients {values['fully_concordant_patients']}, "
-              f"agreement (all drugs) {values['agreement_all_drugs']:.2f}%, TCVR {values['tcvr_all_visits']:.2f}%")
+    print(f"Doctors' softened policy at eps {main_epsilon:g}: PHWIS {softened['phwis']:.4f}, "
+          f"plain WIS {softened['wis']:.4f}, ESS {softened['ess']:.1f} (sum w {softened['sum_weights']:.4g}, "
+          f"sum w^2 {softened['sum_squared_weights']:.4g}), group ESS {softened['group_ess_total']:.1f}")
 
 
 def parse_arguments() -> argparse.Namespace:

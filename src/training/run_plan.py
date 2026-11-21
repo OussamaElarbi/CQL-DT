@@ -1,30 +1,49 @@
 """
-Run lists for experiments E1-E5 and the selection of the best setting per discount (Spec S7 Part 9; T10, T11, V10).
+Run lists for experiments E1-E6 and the selection of the best setting per discount (Spec S7 Part 9, revised by
+S7c, S7d and S7e; T10, T11, V10).
 
 Run-list columns: run_name, experiment, cql_alpha, tier1_weight, discount,
-seed, sampler, link_variant. run_name =
+seed, sampler, link_variant, tier2_variant. run_name =
 {experiment}_g{discount}_a{cql_alpha}_l{tier1_weight}_{sampler}_{link_variant}_s{seed},
 numbers written with the shortest form ('%g': 0.0 -> 0, 0.99 -> 0.99, 1.0 -> 1).
+When tier2_variant is not 'main', _t2{tier2_variant} is inserted before
+the seed (..._main_t2run2_s5); a 'main' run keeps the name it had
+before S7d. A run list without the tier2_variant column means 'main'.
 
-| Experiment | Built from | Settings | Seeds |
-|---|---|---|---|
-| E1 tuning | grids | every alpha x lambda x gamma, rule_firing_half, main | tuning |
-| E2 final | selected_settings.csv | chosen (alpha, lambda) per gamma | final |
-| E3 no sampler | selected | chosen per gamma, uniform | final |
-| E4 links | selected | chosen setting of the best gamma, S2 and S3 | final |
-| E5 H2 | selected | chosen alpha per gamma, tier1_weight = 0 | final |
+| Experiment | Built from | Settings | Seeds | Runs |
+|---|---|---|---|---|
+| E1 tuning | grids | every alpha (8) x lambda (3) x gamma (4), rule_firing_half, main | tuning (0-4) | 480 |
+| E2 final | selected_settings.csv | chosen (alpha, lambda) per gamma | final (5-9) | 20 |
+| E3 no sampler | selected | chosen per gamma, uniform | final | 20 |
+| E4 links | selected | chosen per gamma, link variants S2 and S3 | final | 40 |
+| E5 H2 | selected | chosen alpha per gamma, tier1_weight = 0 | final | 20 |
+| E6 Tier-2 scoring | selected | chosen per gamma, trained on tier2_training_variants | final | 40 |
 
 E1 lists the seeds outermost (all settings with seed 0 first), so a part
-of E1 always has the same number of seeds per setting.
+of it always has the same number of seeds per setting. E2-E6 read the MAIN
+selection (selected_settings.csv); a discount with no chosen setting is
+left out (missing_discounts).
 
-Selection (V10, revised by S7c): per setting (alpha, lambda, gamma), the
-IQM over seeds of score_main_phwis with a seed bootstrap 95% CI (T11),
-and the IQM of TCVR, plain WIS and the 2- and 3-visit group ESS. A setting
-is eligible if IQM TCVR <= the doctors' val TCVR; there is no ESS
-condition. Per gamma, the eligible setting with the highest IQM PHWIS is
-chosen, or none. For the chosen settings, a patient bootstrap 95% CI (V9)
-resamples the val patients and recomputes PHWIS from the saved patient log
-weights of the 5 tuning seeds.
+Selection (S7e, R-D1 to R-D10; S7e-A), over the usable E1 runs of each setting
+(gamma, alpha, lambda) (status completed or stopped_no_improvement):
+
+- Setting table: mean and sample SD (n - 1) over seeds of the run scores
+  (PHWIS, plain WIS, ESS, group ESS (reported only, S7e-A), TCVR,
+  agreement). eligible = at least
+  selection.minimum_usable_seeds usable seeds and mean TCVR <= the
+  doctors' val TCVR. No confidence intervals (R-D3).
+- Pareto frontier per gamma among the eligible settings: no other eligible
+  setting has mean PHWIS >= and mean ESS >= it with one strictly greater
+  (Sun & Tang 2025).
+- Frontier phase (selection.ess_cutoff null): the table, the frontier and
+  frontier_report.md; nothing is chosen.
+- Selection phase (ess_cutoff set): main rule, per gamma the eligible
+  setting with mean ESS >= cutoff and the highest mean PHWIS
+  (selected_settings.csv, used for E2-E6); Rule B, per gamma the eligible
+  setting with mean PHWIS above a bar and the highest mean ESS, against
+  two bars (S7e-A): the doctors' observed mean return and the PHWIS of
+  the doctors' softened policy (reported only); the cutoff sweep over frontier settings (Tang et al.
+  2022, App. D.3); the outcome-only choice (S7d, reported only).
 """
 
 from __future__ import annotations
@@ -35,13 +54,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.training.evaluation import patient_bootstrap_indices, per_horizon_wis_of_rows, percentile_interval
-from src.training.run_logging import RUN_SETTING_COLUMNS, epsilon_key, read_patient_log_weights, run_directory
+from src.training.run_logging import (
+    DEFAULT_TIER2_VARIANT,
+    FINAL_STATUSES,
+    RUN_SETTING_COLUMNS,
+    epsilon_key,
+    with_tier2_variant,
+)
 from src.transitions import project_path
 
-EXPERIMENTS = ("E1", "E2", "E3", "E4", "E5")
+EXPERIMENTS = ("E1", "E2", "E3", "E4", "E5", "E6")
+TUNING_EXPERIMENTS = ("E1",)                         # built from the grids, tuning seeds; the selection ranks it
+LINK_VARIANTS_OF_E4 = ("S2", "S3")
 SETTING_COLUMNS = ["discount", "cql_alpha", "tier1_weight"]
 USABLE_STATUSES = ("completed", "stopped_no_improvement")
+PHASES = ("frontier", "select")
 
 
 # ---------------------------------------------------------------- run lists
@@ -51,295 +78,645 @@ def format_number(value: float) -> str:
 
 
 def make_run_name(experiment: str, discount: float, cql_alpha: float, tier1_weight: float, sampler: str,
-                  link_variant: str, seed: int) -> str:
+                  link_variant: str, seed: int, tier2_variant: str = DEFAULT_TIER2_VARIANT) -> str:
+    """The run name; _t2{tier2_variant} comes before the seed only when the variant is not 'main'."""
+    tier2_part = "" if tier2_variant == DEFAULT_TIER2_VARIANT else f"_t2{tier2_variant}"
     return (f"{experiment}_g{format_number(discount)}_a{format_number(cql_alpha)}_l{format_number(tier1_weight)}"
-            f"_{sampler}_{link_variant}_s{int(seed)}")
+            f"_{sampler}_{link_variant}{tier2_part}_s{int(seed)}")
 
 
 def _run_row(experiment, discount, cql_alpha, tier1_weight, seed, sampler="rule_firing_half",
-             link_variant="main") -> dict:
-    return {"run_name": make_run_name(experiment, discount, cql_alpha, tier1_weight, sampler, link_variant, seed),
+             link_variant="main", tier2_variant=DEFAULT_TIER2_VARIANT) -> dict:
+    return {"run_name": make_run_name(experiment, discount, cql_alpha, tier1_weight, sampler, link_variant, seed,
+                                      tier2_variant),
             "experiment": experiment, "cql_alpha": float(cql_alpha), "tier1_weight": float(tier1_weight),
-            "discount": float(discount), "seed": int(seed), "sampler": sampler, "link_variant": link_variant}
+            "discount": float(discount), "seed": int(seed), "sampler": sampler, "link_variant": link_variant,
+            "tier2_variant": tier2_variant}
+
+
+def selection_directory(config: dict) -> Path:
+    return project_path(config['runs_dir']) / "selection"
 
 
 def selected_settings_path(config: dict) -> Path:
-    return project_path(config['runs_dir']) / "selection" / "selected_settings.csv"
+    """The main selection (R-D7): the one E2-E6 are built from."""
+    return selection_directory(config) / "selected_settings.csv"
+
+
+def outcome_only_settings_path(config: dict) -> Path:
+    """The outcome-only selection (S7d Part 4.3): reported only."""
+    return selection_directory(config) / "selected_settings_outcome_only.csv"
 
 
 def run_list_path(experiment: str, config: dict) -> Path:
     return project_path(config['runs_dir']) / "run_lists" / f"{experiment}.csv"
 
 
+def read_selected_settings(config: dict, experiment: str = "E2-E6") -> pd.DataFrame:
+    """selected_settings.csv (the main selection); raises FileNotFoundError if it is not written yet."""
+    path = selected_settings_path(config)
+    if not path.exists():
+        raise FileNotFoundError(f"{experiment} needs {path}: set selection.ess_cutoff in configs/train.yaml and run "
+                                "python -m scripts.select_settings --phase select first.")
+    return pd.read_csv(path)
+
+
+def missing_discounts(selected: pd.DataFrame, config: dict) -> list[float]:
+    """The discounts of grids.discount with no chosen setting in selected (E2-E6 leave them out)."""
+    chosen = {float(discount) for discount in selected['discount']}
+    return [float(discount) for discount in config['grids']['discount'] if float(discount) not in chosen]
+
+
 def make_run_list(experiment: str, config: dict, selected: pd.DataFrame | None = None) -> pd.DataFrame:
     """
     The run list of one experiment (table in the module docstring).
 
-    selected is selected_settings.csv (read from runs/selection/ if None);
-    E2-E5 raise FileNotFoundError without it.
+    selected is the main selection, selected_settings.csv (read from
+    runs/selection/ if None); E2-E6 raise FileNotFoundError without it. A
+    discount with no chosen setting has no runs in E2-E6.
     """
     grids = config['grids']
-    if experiment == "E1":
-        rows = [_run_row("E1", discount, cql_alpha, tier1_weight, seed)
+    if experiment not in EXPERIMENTS:
+        raise ValueError(f"Unknown experiment {experiment!r}: expected one of {EXPERIMENTS}.")
+    if experiment in TUNING_EXPERIMENTS:
+        rows = [_run_row(experiment, discount, cql_alpha, tier1_weight, seed)
                 for seed, discount, cql_alpha, tier1_weight in itertools.product(
                     grids['tuning_seeds'], grids['discount'], grids['cql_alpha'], grids['tier1_weight'])]
         return pd.DataFrame(rows, columns=RUN_SETTING_COLUMNS)
-    if experiment not in EXPERIMENTS:
-        raise ValueError(f"Unknown experiment {experiment!r}: expected one of {EXPERIMENTS}.")
 
     if selected is None:
-        path = selected_settings_path(config)
-        if not path.exists():
-            raise FileNotFoundError(f"{experiment} needs {path}: run python -m scripts.select_settings "
-                                    "--experiment E1 first.")
-        selected = pd.read_csv(path)
+        selected = read_selected_settings(config, experiment)
     if selected.empty:
         raise ValueError(f"{experiment}: selected_settings.csv chooses no setting for any discount.")
+    chosen_settings = list(selected.sort_values('discount').itertuples(index=False))
     seeds = grids['final_seeds']
     rows = []
     if experiment in ("E2", "E3"):
         sampler = "rule_firing_half" if experiment == "E2" else "uniform"
-        for setting, seed in itertools.product(selected.itertuples(index=False), seeds):
+        for setting, seed in itertools.product(chosen_settings, seeds):
             rows.append(_run_row(experiment, setting.discount, setting.cql_alpha, setting.tier1_weight, seed,
                                  sampler=sampler))
     elif experiment == "E4":
-        best = selected.loc[selected['iqm_main_wis'].idxmax()]
-        for link_variant, seed in itertools.product(("S2", "S3"), seeds):
-            rows.append(_run_row("E4", best['discount'], best['cql_alpha'], best['tier1_weight'], seed,
+        for setting, link_variant, seed in itertools.product(chosen_settings, LINK_VARIANTS_OF_E4, seeds):
+            rows.append(_run_row("E4", setting.discount, setting.cql_alpha, setting.tier1_weight, seed,
                                  link_variant=link_variant))
     elif experiment == "E5":
-        for setting, seed in itertools.product(selected.itertuples(index=False), seeds):
+        for setting, seed in itertools.product(chosen_settings, seeds):
             rows.append(_run_row("E5", setting.discount, setting.cql_alpha, 0.0, seed))
+    elif experiment == "E6":
+        for setting, tier2_variant, seed in itertools.product(chosen_settings, grids['tier2_training_variants'],
+                                                              seeds):
+            rows.append(_run_row("E6", setting.discount, setting.cql_alpha, setting.tier1_weight, seed,
+                                 tier2_variant=tier2_variant))
     return pd.DataFrame(rows, columns=RUN_SETTING_COLUMNS)
 
 
 def read_run_list(path: str | Path) -> list[dict]:
-    return pd.read_csv(project_path(path)).to_dict(orient="records")
+    """The rows of a run-list CSV; a list written before S7d (no tier2_variant column) gets 'main'."""
+    return with_tier2_variant(pd.read_csv(project_path(path))).to_dict(orient="records")
 
 
-# ---------------------------------------------------------------- IQM and bootstrap (T11)
+# ---------------------------------------------------------------- mean and SD over seeds (R-D1, R-D2)
 
-def interquartile_mean(values, trim_share: float = 0.25) -> float:
+def mean_and_sd(values) -> tuple[float, float]:
     """
-    Mean after dropping floor(trim_share * n) values from each end of the sorted values.
-
-    With 5 seeds, 1 each side: the mean of the middle 3. NaN if any value is NaN or there are none.
+    Mean and sample SD (divide by n - 1) of the values (Nambiar et al. 2023, Table 4; Tang & Wiens 2021,
+    section 5.1.1). NaN mean with no values; NaN SD with fewer than 2.
     """
-    values = np.sort(np.asarray(values, dtype=np.float64))
-    if len(values) == 0 or np.isnan(values).any():
-        return float("nan")
-    cut = int(np.floor(trim_share * len(values)))
-    return float(values[cut:len(values) - cut].mean())
-
-
-def bootstrap_interval(values, resamples: int, seed: int, level: float = 0.95) -> tuple[float, float]:
-    """Percentile bootstrap CI of the IQM: resample the values with replacement `resamples` times."""
     values = np.asarray(values, dtype=np.float64)
-    if len(values) == 0 or np.isnan(values).any():
+    values = values[~np.isnan(values)]
+    if len(values) == 0:
         return float("nan"), float("nan")
-    generator = np.random.default_rng(seed)
-    resampled = values[generator.integers(0, len(values), size=(resamples, len(values)))]
-    iqms = np.array([interquartile_mean(row) for row in resampled])
-    tail = (1.0 - level) / 2 * 100
-    return float(np.percentile(iqms, tail)), float(np.percentile(iqms, 100 - tail))
+    return float(values.mean()), (float(values.std(ddof=1)) if len(values) > 1 else float("nan"))
 
 
-# ---------------------------------------------------------------- selection (V10)
+# ---------------------------------------------------------------- setting table and frontier (R-D7, R-D12)
 
-def setting_table(index: pd.DataFrame, doctors_tcvr: float, config: dict, phwis_column: str = "score_main_phwis",
-                  wis_column: str = "score_main_wis") -> pd.DataFrame:
+def minimum_usable_seeds(config: dict) -> int:
+    return int(config['selection']['minimum_usable_seeds'])
+
+
+def tuning_runs(index: pd.DataFrame) -> pd.DataFrame:
+    """The runs the selection ranks: E1, rule_firing_half sampler, main links, main Tier-2."""
+    index = with_tier2_variant(index)
+    return index[(index['experiment'].isin(TUNING_EXPERIMENTS)) & (index['sampler'] == "rule_firing_half")
+                 & (index['link_variant'] == "main") & (index['tier2_variant'] == DEFAULT_TIER2_VARIANT)]
+
+
+def score_columns(epsilon: float | None, config: dict) -> dict:
+    """runs_index columns of the run scores at epsilon (None = the main epsilon): phwis, wis, ess, group_ess."""
+    if epsilon is None or float(epsilon) == float(config['evaluation']['main_epsilon']):
+        return {"phwis": "score_main_phwis", "wis": "score_main_wis", "ess": "score_main_ess",
+                "group_ess": "score_main_group_ess_total"}
+    key = epsilon_key(epsilon)
+    return {"phwis": f"score_phwis_{key}", "wis": f"score_wis_{key}", "ess": f"score_ess_{key}",
+            "group_ess": f"score_group_ess_total_{key}"}
+
+
+def pareto_frontier(phwis, ess) -> np.ndarray:
     """
-    One row per E1 setting: IQM PHWIS [seed CI], IQM plain WIS, IQM TCVR, IQM group ESS (2 and 3 visits),
-    eligibility (IQM TCVR <= doctors_tcvr), seed counts.
-
-    Uses the E1 runs (rule_firing_half, main) whose status is completed or
-    stopped_no_improvement; diverged and unfinished seeds are counted, not
-    used.
+    Boolean mask of the points on the Pareto frontier (Sun & Tang 2025: "the set of candidate policies for
+    which no other policy simultaneously achieves both higher WIS and higher ESS"): a point is off the frontier
+    when another has PHWIS >= and ESS >= it with at least one strictly greater. NaN points are never on it.
     """
-    evaluation = config['evaluation']
-    e1_runs = index[(index['experiment'] == "E1") & (index['sampler'] == "rule_firing_half")
-                    & (index['link_variant'] == "main")]
+    phwis, ess = np.asarray(phwis, dtype=np.float64), np.asarray(ess, dtype=np.float64)
+    valid = ~(np.isnan(phwis) | np.isnan(ess))
+    on_frontier = valid.copy()
+    for position in np.flatnonzero(valid):
+        at_least = valid & (phwis >= phwis[position]) & (ess >= ess[position])
+        strictly = (phwis > phwis[position]) | (ess > ess[position])
+        if (at_least & strictly).any():
+            on_frontier[position] = False
+    return on_frontier
+
+
+def setting_table(index: pd.DataFrame, doctors_tcvr: float, config: dict, epsilon: float | None = None) -> pd.DataFrame:
+    """
+    One row per E1 setting (Part 6.1): seeds_used, diverged_seeds, seeds_unfinished, mean_ / sd_ of PHWIS,
+    plain WIS, ESS, group ESS (S7e-A, used by no rule) (at epsilon; None = main) and TCVR,
+    mean_agreement_all_drugs, eligible, on_frontier, diverged_runs, usable_runs.
+
+    Usable runs: status completed or stopped_no_improvement; diverged and
+    unfinished seeds are counted, not used. eligible = seeds_used >=
+    selection.minimum_usable_seeds and mean_tcvr <= doctors_tcvr.
+    on_frontier: Pareto frontier of (mean_phwis, mean_ess) among the
+    eligible settings of the same discount.
+    """
+    columns = score_columns(epsilon, config)
+    minimum_seeds = minimum_usable_seeds(config)
     rows = []
-    for setting, runs in e1_runs.groupby(SETTING_COLUMNS, sort=True):
+    for setting, runs in tuning_runs(index).groupby(SETTING_COLUMNS, sort=True):
         usable = runs[runs['status'].isin(USABLE_STATUSES)]
-        ci_seeds_low, ci_seeds_high = bootstrap_interval(usable[phwis_column], evaluation['seed_bootstrap_resamples'],
-                                                         evaluation['seed_bootstrap_seed'])
-        iqm_tcvr = interquartile_mean(usable['score_tcvr_all_visits'])
-        rows.append({
-            **dict(zip(SETTING_COLUMNS, setting)),
-            "iqm_main_phwis": interquartile_mean(usable[phwis_column]),
-            "ci_seeds_low": ci_seeds_low, "ci_seeds_high": ci_seeds_high,
-            "iqm_main_wis": interquartile_mean(usable[wis_column]),
-            "iqm_tcvr_all_visits": iqm_tcvr,
-            "iqm_group_ess_2_visits": interquartile_mean(usable['score_group_ess_2_visits']),
-            "iqm_group_ess_3_visits": interquartile_mean(usable['score_group_ess_3_visits']),
-            "eligible": bool(iqm_tcvr <= doctors_tcvr),
-            "seeds_used": int(len(usable)),
-            "seeds_diverged": int((runs['status'] == "diverged").sum()),
-            "seeds_unfinished": int((~runs['status'].isin(USABLE_STATUSES + ("diverged",))).sum()),
-            "diverged_runs": ";".join(runs.loc[runs['status'] == "diverged", 'run_name']),
-            "usable_runs": ";".join(usable['run_name']),
-        })
-    return pd.DataFrame(rows)
+        row = {**dict(zip(SETTING_COLUMNS, setting)), "seeds_used": int(len(usable)),
+               "diverged_seeds": int((runs['status'] == "diverged").sum()),
+               "seeds_unfinished": int((~runs['status'].isin(USABLE_STATUSES + ("diverged",))).sum())}
+        for name, column in (("phwis", columns['phwis']), ("wis", columns['wis']), ("ess", columns['ess']),
+                             ("group_ess", columns['group_ess']), ("tcvr", "score_tcvr_all_visits"),
+                             ("agreement_all_drugs", "score_agreement_all_drugs")):
+            values = usable[column] if column in usable else []
+            row[f"mean_{name}"], row[f"sd_{name}"] = mean_and_sd(values)
+        row['eligible'] = bool(row['seeds_used'] >= minimum_seeds and row['mean_tcvr'] <= doctors_tcvr)
+        row['diverged_runs'] = ";".join(runs.loc[runs['status'] == "diverged", 'run_name'])
+        row['usable_runs'] = ";".join(usable['run_name'])
+        rows.append(row)
+    table = pd.DataFrame(rows)
+    if table.empty:
+        return table
+    table['on_frontier'] = False
+    for _, settings in table[table['eligible']].groupby('discount'):
+        mask = pareto_frontier(settings['mean_phwis'], settings['mean_ess'])
+        table.loc[settings.index[mask], 'on_frontier'] = True
+    return table
 
 
-def choose_per_discount(table: pd.DataFrame) -> pd.DataFrame:
-    """The eligible setting with the highest IQM PHWIS for each discount (a discount with none is left out)."""
-    eligible = table[table['eligible'] & table['iqm_main_phwis'].notna()]
-    if eligible.empty:
-        return eligible.copy()
-    best_rows = eligible.loc[eligible.groupby('discount')['iqm_main_phwis'].idxmax()]
+# ---------------------------------------------------------------- the rules (R-D7, R-D9, R-D10)
+
+def _highest_per_discount(candidates: pd.DataFrame, column: str) -> pd.DataFrame:
+    candidates = candidates[candidates[column].notna()]
+    if candidates.empty:
+        return candidates.copy()
+    best_rows = candidates.loc[candidates.groupby('discount')[column].idxmax()]
     return best_rows.sort_values('discount').reset_index(drop=True)
 
 
-def select_settings(index: pd.DataFrame, doctors_tcvr: float, config: dict) -> dict:
-    """
-    The selection of Part 9.3 (S7c Part 4.1).
+def choose_main(table: pd.DataFrame, ess_cutoff: float) -> pd.DataFrame:
+    """Main rule (R-D7): per discount, the highest mean PHWIS among eligible settings with mean ESS >= ess_cutoff."""
+    return _highest_per_discount(table[table['eligible'] & (table['mean_ess'] >= float(ess_cutoff))], 'mean_phwis')
 
-    Returns
-    -------
-    dict
-        'table' (every setting, main epsilon), 'selected' (chosen per
-        discount), 'epsilon_tables' ({epsilon key: (table, chosen)} for
-        every epsilon of the grid, ranked by PHWIS at that epsilon).
+
+def choose_rule_b(table: pd.DataFrame, bar: float) -> pd.DataFrame:
+    """Rule B (R-D10, reported only): per discount, the highest mean ESS among eligible settings with mean PHWIS
+    above the bar (rule_b_bars)."""
+    return _highest_per_discount(table[table['eligible'] & (table['mean_phwis'] > bar)], 'mean_ess')
+
+
+def rule_b_bars(reference_values: dict, epsilon: float) -> dict:
+    """The two bars of Rule B (S7e-A, A2): 'observed' = doctors' mean return; 'softened' = PHWIS of the
+    doctors' softened policy at epsilon (same estimator as the agent, Nambiar et al. 2023)."""
+    return {"observed": reference_values['mean_patient_return'],
+            "softened": reference_values['doctors_softened'][epsilon_key(epsilon)]['phwis']}
+
+
+def choose_outcome_only(table: pd.DataFrame, config: dict) -> pd.DataFrame:
+    """Outcome-only choice (S7d, reported only): per discount, the highest mean PHWIS among settings with at least
+    minimum_usable_seeds usable seeds; no TCVR and no ESS condition."""
+    return _highest_per_discount(table[table['seeds_used'] >= minimum_usable_seeds(config)], 'mean_phwis')
+
+
+def settings_with_too_few_seeds(table: pd.DataFrame, config: dict) -> pd.DataFrame:
+    """The settings with fewer than minimum_usable_seeds usable seeds (never eligible)."""
+    return (table[table['seeds_used'] < minimum_usable_seeds(config)].sort_values(SETTING_COLUMNS)
+            .reset_index(drop=True))
+
+
+def sweep_cutoffs(largest_ess: float, step: float) -> list[float]:
+    """0, step, 2 step, ... up to largest_ess (inclusive)."""
+    if np.isnan(largest_ess) or largest_ess < 0:
+        return []
+    return [float(step * position) for position in range(int(np.floor(largest_ess / step + 1e-9)) + 1)]
+
+
+SWEEP_COLUMNS = ["discount", "ess_cutoff", "cql_alpha", "tier1_weight", "mean_phwis", "sd_phwis", "mean_ess",
+                 "sd_ess", "mean_group_ess", "sd_group_ess", "mean_tcvr", "sd_tcvr"]
+
+
+def cutoff_sweep(table: pd.DataFrame, step: float) -> pd.DataFrame:
     """
+    The cutoff sweep (R-D9; Tang et al. 2022, App. D.3: "we sweep this threshold and compare the resultant
+    selected policies ... (only using candidate models that lie on the validation Pareto frontier)").
+
+    Per discount, cutoffs 0, step, ... up to the largest mean ESS of its
+    eligible settings; per cutoff, the highest mean PHWIS among its
+    frontier settings with mean ESS >= cutoff. One row per discount and
+    cutoff.
+    """
+    rows = []
+    for discount, settings in table.groupby('discount', sort=True):
+        eligible = settings[settings['eligible']]
+        frontier = eligible[eligible['on_frontier']]
+        largest = float(eligible['mean_ess'].max()) if len(eligible) else float("nan")
+        for cutoff in sweep_cutoffs(largest, step):
+            candidates = frontier[frontier['mean_ess'] >= cutoff]
+            row = {"discount": discount, "ess_cutoff": cutoff}
+            if len(candidates):
+                best = candidates.loc[candidates['mean_phwis'].idxmax()]
+                row.update({column: best[column] for column in SWEEP_COLUMNS[2:]})
+            rows.append(row)
+    return pd.DataFrame(rows, columns=SWEEP_COLUMNS)
+
+
+# ---------------------------------------------------------------- the two phases (Part 6.3)
+
+def runs_not_finished(index: pd.DataFrame, config: dict) -> dict:
+    """
+    The E1 runs that cannot be used yet: 'expected' (runs in the E1 run list), 'missing' (no row in the index)
+    and 'unfinished' (a row whose status is not final).
+    """
+    expected_names = list(make_run_list("E1", config)['run_name'])
+    statuses = dict(zip(index['run_name'], index['status'])) if len(index) else {}
+    return {"expected": len(expected_names),
+            "missing": [name for name in expected_names if name not in statuses],
+            "unfinished": [name for name in expected_names
+                           if name in statuses and statuses[name] not in FINAL_STATUSES]}
+
+
+def frontier_phase(index: pd.DataFrame, reference_values: dict, config: dict) -> dict:
+    """
+    The frontier phase: 'table' (main epsilon), 'epsilon_tables' ({epsilon key: table} for every epsilon of the
+    grid), 'outcome_only', 'too_few_seeds' and 'runs_not_finished'. Nothing is chosen.
+    """
+    doctors_tcvr = reference_values['tcvr_all_visits']
     table = setting_table(index, doctors_tcvr, config)
-    epsilon_tables = {}
-    for epsilon in config['evaluation']['epsilon_grid']:
-        key = epsilon_key(epsilon)
-        epsilon_table = setting_table(index, doctors_tcvr, config, f"score_phwis_{key}", f"score_wis_{key}")
-        epsilon_tables[key] = (epsilon_table, choose_per_discount(epsilon_table))
-    return {"table": table, "selected": choose_per_discount(table), "epsilon_tables": epsilon_tables}
+    return {"table": table,
+            "epsilon_tables": {epsilon_key(epsilon): setting_table(index, doctors_tcvr, config, epsilon)
+                               for epsilon in config['evaluation']['epsilon_grid']},
+            "outcome_only": choose_outcome_only(table, config) if len(table) else table,
+            "too_few_seeds": settings_with_too_few_seeds(table, config) if len(table) else table,
+            "runs_not_finished": runs_not_finished(index, config),
+            "ess_cutoff": None}
 
 
-# ---------------------------------------------------------------- patient bootstrap (V9, S7c Part 4.2)
-
-def patient_bootstrap_phwis(log_weights_per_seed: list[np.ndarray], returns: np.ndarray, stay_lengths: np.ndarray,
-                            resamples: np.ndarray) -> np.ndarray:
+def select_settings(index: pd.DataFrame, reference_values: dict, config: dict, ess_cutoff: float) -> dict:
     """
-    The IQM over seeds of the last-N mean PHWIS, recomputed on every patient resample: [resamples].
-
-    log_weights_per_seed: one [N evaluations, P] array per seed (the last N
-    evaluations' main-epsilon truncated log weights). resamples: [R, P]
-    patient indices (the same resampled patients for every seed and
-    evaluation). A length absent from a resample simply has no group.
+    The selection phase: frontier_phase plus 'ess_cutoff', 'selected' (main rule, used for E2-E6), 'rule_b_bars'
+    and 'rule_b' ({'observed': choice, 'softened': choice}, S7e-A), 'sweep' (cutoff_sweep) and
+    'epsilon_selected' ({epsilon key: main rule at that epsilon, same cutoff}).
     """
-    iqms = np.empty(len(resamples))
-    for resample_number, patients in enumerate(resamples):
-        resampled_returns, resampled_lengths = returns[patients], stay_lengths[patients]
-        seed_means = [per_horizon_wis_of_rows(log_weights[:, patients], resampled_returns, resampled_lengths).mean()
-                      for log_weights in log_weights_per_seed]
-        iqms[resample_number] = interquartile_mean(seed_means)
-    return iqms
+    result = frontier_phase(index, reference_values, config)
+    table = result['table']
+    bars = rule_b_bars(reference_values, config['evaluation']['main_epsilon'])
+    result.update({
+        "ess_cutoff": float(ess_cutoff),
+        "selected": choose_main(table, ess_cutoff),
+        "rule_b_bars": bars,
+        "rule_b": {name: choose_rule_b(table, bar) for name, bar in bars.items()},
+        "sweep": cutoff_sweep(table, config['selection']['ess_cutoff_sweep_step']),
+        "epsilon_selected": {key: choose_main(epsilon_table, ess_cutoff)
+                             for key, epsilon_table in result['epsilon_tables'].items()},
+    })
+    return result
 
 
-def patient_bootstrap_interval(run_names: list[str], returns: np.ndarray, stay_lengths: np.ndarray,
-                               config: dict) -> dict:
+def write_phase_outputs(phase: str, index: pd.DataFrame, reference_values: dict, config: dict) -> dict:
     """
-    Patient bootstrap 95% CI of a chosen setting's IQM PHWIS from its seeds' saved log weights.
+    Run one phase and write its files to runs/selection/ (figures are drawn by scripts/plot_frontier.py).
 
-    Returns ci_patients_low, ci_patients_high, the point estimate on the
-    full val set (iqm over seeds of the last-N mean) and the seeds used.
+    frontier: setting_table.csv, frontier_report.md. select: the same plus
+    selected_settings.csv, selected_settings_outcome_only.csv,
+    rule_b_settings.csv, cutoff_sweep.csv and selection_report.md.
+
+    Raises
+    ------
+    ValueError
+        select with selection.ess_cutoff null, or with E1 runs missing or
+        unfinished; an unknown phase.
     """
-    evaluation = config['evaluation']
-    last_n = evaluation['last_evaluations_for_score']
-    log_weights_per_seed = []
-    for run_name in run_names:
-        _, log_weights = read_patient_log_weights(run_directory(run_name, config))
-        log_weights_per_seed.append(log_weights[-last_n:])
-    resamples = patient_bootstrap_indices(len(returns), evaluation['patient_bootstrap_resamples'],
-                                          evaluation['patient_bootstrap_seed'])
-    iqms = patient_bootstrap_phwis(log_weights_per_seed, returns, stay_lengths, resamples)
-    low, high = percentile_interval(iqms)
-    full_sample = patient_bootstrap_phwis(log_weights_per_seed, returns, stay_lengths,
-                                          np.arange(len(returns))[None, :])
-    return {"ci_patients_low": low, "ci_patients_high": high, "point_estimate": float(full_sample[0]),
-            "seeds_used": len(run_names)}
+    if phase not in PHASES:
+        raise ValueError(f"Unknown phase {phase!r}: expected one of {PHASES}.")
+    ess_cutoff = config['selection']['ess_cutoff']
+    if phase == "select":
+        if ess_cutoff is None:
+            raise ValueError("selection.ess_cutoff is null in configs/train.yaml: read "
+                             "runs/selection/frontier_report.md, set the cutoff, then run --phase select.")
+        not_finished = runs_not_finished(index, config)
+        if not_finished['missing'] or not_finished['unfinished']:
+            raise ValueError(f"E1 is not finished: {len(not_finished['missing'])} of {not_finished['expected']} "
+                             f"runs missing, {len(not_finished['unfinished'])} unfinished.")
+    discounts = [float(discount) for discount in config['grids']['discount']]
+    output_dir = selection_directory(config)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if phase == "frontier":
+        result = frontier_phase(index, reference_values, config)
+    else:
+        result = select_settings(index, reference_values, config, ess_cutoff)
+    result['table'].to_csv(output_dir / "setting_table.csv", index=False)
+    (output_dir / "frontier_report.md").write_text(frontier_report(result, reference_values, config, discounts))
+    if phase == "select":
+        result['selected'].to_csv(selected_settings_path(config), index=False)
+        result['outcome_only'].to_csv(outcome_only_settings_path(config), index=False)
+        rule_b_table(result).to_csv(output_dir / "rule_b_settings.csv", index=False)
+        result['sweep'].to_csv(output_dir / "cutoff_sweep.csv", index=False)
+        (output_dir / "selection_report.md").write_text(selection_report(result, reference_values, config,
+                                                                         discounts))
+    return result
 
 
-def add_patient_bootstrap(selected: pd.DataFrame, returns: np.ndarray, stay_lengths: np.ndarray,
-                          config: dict) -> pd.DataFrame:
-    """selected with ci_patients_low / ci_patients_high columns, one patient bootstrap per chosen setting."""
-    selected = selected.copy()
-    lows, highs = [], []
-    for _, row in selected.iterrows():
-        run_names = [name for name in str(row['usable_runs']).split(";") if name]
-        interval = patient_bootstrap_interval(run_names, returns, stay_lengths, config)
-        lows.append(interval['ci_patients_low'])
-        highs.append(interval['ci_patients_high'])
-    selected['ci_patients_low'], selected['ci_patients_high'] = lows, highs
-    return selected
+def rule_b_table(result: dict) -> pd.DataFrame:
+    """rule_b_settings.csv: both Rule B choices, with the columns bar (observed / softened) and bar_value first."""
+    frames = [choice.assign(bar=name, bar_value=result['rule_b_bars'][name])
+              for name, choice in result['rule_b'].items()]
+    table = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    leading = ["bar", "bar_value"]
+    return table[leading + [column for column in table.columns if column not in leading]] if len(table) \
+        else pd.DataFrame(columns=leading)
 
 
-# ---------------------------------------------------------------- report
+# ---------------------------------------------------------------- reports
 
 def _setting_label(row) -> str:
-    return f"alpha {format_number(row['cql_alpha'])}, lambda {format_number(row['tier1_weight'])}"
+    return f"α {format_number(row['cql_alpha'])}, λ₁ {format_number(row['tier1_weight'])}"
+
+
+def _is_missing(value) -> bool:
+    return value is None or (isinstance(value, (float, np.floating)) and np.isnan(value))
 
 
 def _format(value, digits=4) -> str:
-    return "—" if value is None or (isinstance(value, float) and np.isnan(value)) else f"{value:.{digits}f}"
+    return "–" if _is_missing(value) else f"{value:.{digits}f}"
 
 
-def selection_report(selection: dict, reference_values: dict, config: dict, discounts: list[float]) -> str:
-    """selection_report.md: the full table per discount, the patient CIs of the chosen settings, the epsilon
-    sensitivity and the diverged runs."""
-    evaluation = config['evaluation']
-    doctors_tcvr = reference_values['tcvr_all_visits']
-    doctors_ci = reference_values.get('doctors_patient_bootstrap_ci')
-    table, selected = selection['table'], selection['selected']
-    has_patient_ci = 'ci_patients_low' in selected.columns
-    lines = ["# E1 selection report (Spec S7 Part 9.3, revised by S7c)", "",
-             f"Score: IQM over seeds of the mean main-epsilon (ε = {evaluation['main_epsilon']:g}) per-horizon WIS "
-             f"(PHWIS, Doroudi et al. 2018) over the last {evaluation['last_evaluations_for_score']} evaluations; "
-             f"seed bootstrap 95% CI ({evaluation['seed_bootstrap_resamples']} resamples, "
-             f"seed {evaluation['seed_bootstrap_seed']}).",
-             f"Eligible: IQM TCVR ≤ doctors' val TCVR ({doctors_tcvr:.2f}%). No ESS condition.",
-             f"Doctors' mean return {reference_values['mean_patient_return']:.4f}"
-             + (f", patient bootstrap 95% CI [{doctors_ci['low']:.4f}, {doctors_ci['high']:.4f}]." if doctors_ci
-                else "."), ""]
+def mean_sd_text(mean, sd, digits=4) -> str:
+    """'mean ± SD'; '–' for a missing mean, 'mean ± –' for a missing SD (one usable seed)."""
+    return "–" if _is_missing(mean) else f"{mean:.{digits}f} ± {_format(sd, digits)}"
+
+
+def _row_text(row, name: str, digits: int) -> str:
+    return mean_sd_text(row[f"mean_{name}"], row[f"sd_{name}"], digits)
+
+
+def formula_lines(config: dict) -> list[str]:
+    """The formulas of the report header, each with its source."""
+    evaluation, selection = config['evaluation'], config['selection']
+    return [
+        "### Formulas and sources", "",
+        f"- **Run score**: the mean of a run's last {evaluation['last_evaluations_for_score']} validation "
+        "evaluations (Hong et al. 2023b).",
+        f"- **PHWIS** at ε = {evaluation['main_epsilon']:g} per drug: V = Σ_l W_l · Σ_(i: T_i = l) w_i G_i / "
+        "Σ_(i: T_i = l) w_i, W_l = share of patients with exactly l visits (Doroudi et al. 2018); weights "
+        "truncated at the Ionides cap (Ionides 2008).",
+        "- **ESS** = (Σ w)² / Σ w² over all val patients (Elvira et al. 2022, as used by Sun & Tang 2025).",
+        "- **Group ESS** (reported only) = Σ_l (Σ_(i: T_i = l) w_i)² / Σ_(i: T_i = l) w_i², the sum of the "
+        "stay-length groups' ESS (author's judgement). Every non-empty group adds at least 1, so it is never below "
+        "the number of groups; the cutoff uses the plain ESS (Sun & Tang 2025).",
+        "- **Mean ± SD** over the usable seeds: mean = (1/n) Σ x_i; SD = √(Σ (x_i − mean)² / (n − 1)) "
+        "(Nambiar et al. 2023, Table 4: \"The means and standard deviations of the results across 3 seeds are "
+        "reported\"; Tang & Wiens 2021, §5.1.1; n − 1: author's judgement). SD with one seed: –.",
+        f"- **Eligible**: at least {selection['minimum_usable_seeds']} usable seeds (completed or stopped "
+        "without improvement) and mean TCVR ≤ the doctors' val TCVR.",
+        "- **Pareto frontier** (per γ, eligible settings): \"the set of candidate policies for which no other "
+        "policy simultaneously achieves both higher WIS and higher ESS\" (Sun & Tang 2025).",
+        "- **Main rule**: per γ, the highest mean PHWIS among eligible settings with mean ESS ≥ the cutoff "
+        "(Tang et al. 2022: \"the final policies were selected by maximizing validation WIS with ESS of ≥200\"; "
+        "Sun & Tang 2025: \"chose the policy that achieved the highest WIS and has an ESS ≥ the cutoff\"). "
+        "The cutoff is chosen by hand after the frontier plots (Sun & Tang 2025: \"the choice of the ESS "
+        "cutoffs in our model selection stage was manually determined\").",
+        "- **Rule B** (reported only): per γ, the highest mean ESS among eligible settings with mean PHWIS above "
+        "a bar (author's judgement), against two bars: observed = the doctors' mean return; softened = the PHWIS "
+        "of the doctors' softened policy at the same ε (like-for-like with the agent, Nambiar et al. 2023).",
+        f"- **Cutoff sweep**: cutoffs 0, {selection['ess_cutoff_sweep_step']:g}, … up to the largest mean ESS of "
+        "the eligible settings of that γ, frontier settings only (Tang et al. 2022, App. D.3).",
+        "- **Doctors' softened policy**: the doctors' recorded levels evaluated with the same softened estimator: "
+        "per drug ρ = (1 − ε) / π_β(doctor's level) + ε (Nambiar et al. 2023, §5.3: \"To ensure a fair comparison "
+        "between the SoC and the RL agents, we applied softening to the SoC policy and calculated WIS "
+        "estimates.\"). A reference and the softened bar of Rule B, never a selection condition.",
+        ""]
+
+
+def reference_lines(reference_values: dict, config: dict) -> list[str]:
+    """The doctors' line (mean return, TCVR) and the doctors' softened policy line (PHWIS, plain ESS and group ESS
+    at the main epsilon)."""
+    main_key = epsilon_key(config['evaluation']['main_epsilon'])
+    lines = [f"- **Doctors** (val): mean return {reference_values['mean_patient_return']:.4f}, "
+             f"TCVR {reference_values['tcvr_all_visits']:.2f}% of visits."]
+    softened = reference_values.get('doctors_softened', {}).get(main_key)
+    if softened:
+        lines.append(f"- **Doctors' softened policy** (ε = {config['evaluation']['main_epsilon']:g}): PHWIS "
+                     f"{softened['phwis']:.4f}, plain ESS {softened['ess']:.1f} "
+                     f"(Σw = {softened['sum_weights']:.4g}, Σw² = {softened['sum_squared_weights']:.4g}), "
+                     f"group ESS {softened['group_ess_total']:.1f}.")
+    return lines + [""]
+
+
+def _not_finished_lines(result: dict) -> list[str]:
+    not_finished = result['runs_not_finished']
+    missing, unfinished = len(not_finished['missing']), len(not_finished['unfinished'])
+    if not (missing or unfinished):
+        return []
+    return [f"**E1 is not complete: {missing} of {not_finished['expected']} runs are missing and {unfinished} "
+            "are unfinished. They are not used.**", ""]
+
+
+def setting_table_lines(table: pd.DataFrame, discount: float) -> list[str]:
+    """The setting table of one discount, sorted by mean PHWIS."""
+    lines = ["| α | λ₁ | PHWIS | plain WIS | ESS | group ESS | TCVR % | seeds used | diverged | eligible | "
+             "on frontier |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
+    rows = table[table['discount'] == discount].sort_values('mean_phwis', ascending=False, na_position="last")
+    for _, row in rows.iterrows():
+        lines.append(f"| {format_number(row['cql_alpha'])} | {format_number(row['tier1_weight'])} | "
+                     f"{_row_text(row, 'phwis', 4)} | {_row_text(row, 'wis', 4)} | {_row_text(row, 'ess', 1)} | "
+                     f"{_row_text(row, 'group_ess', 1)} | {_row_text(row, 'tcvr', 2)} | {row['seeds_used']} | "
+                     f"{row['diverged_seeds']} | "
+                     f"{'yes' if row['eligible'] else 'no'} | {'yes' if row['on_frontier'] else 'no'} |")
+    return lines + [""]
+
+
+def frontier_lines(table: pd.DataFrame, discount: float) -> list[str]:
+    """The frontier settings of one discount, sorted by mean ESS."""
+    frontier = table[(table['discount'] == discount) & table['on_frontier']].sort_values('mean_ess')
+    if frontier.empty:
+        return ["No eligible setting: no frontier for this γ.", ""]
+    lines = ["Pareto frontier, from low to high ESS:", "",
+             "| α | λ₁ | ESS | group ESS | PHWIS | TCVR % |", "|---|---|---|---|---|---|"]
+    lines += [f"| {format_number(row['cql_alpha'])} | {format_number(row['tier1_weight'])} | "
+              f"{_row_text(row, 'ess', 1)} | {_row_text(row, 'group_ess', 1)} | {_row_text(row, 'phwis', 4)} | "
+              f"{_row_text(row, 'tcvr', 2)} |"
+              for _, row in frontier.iterrows()]
+    return lines + [""]
+
+
+def frontier_report(result: dict, reference_values: dict, config: dict, discounts: list[float]) -> str:
+    """frontier_report.md: per discount, the setting table and its Pareto frontier; nothing is chosen."""
+    main_epsilon = config['evaluation']['main_epsilon']
+    lines = [f"# E1 frontier report (Spec S7e, ε = {main_epsilon:g})", ""]
+    lines += _not_finished_lines(result)
+    lines += reference_lines(reference_values, config) + formula_lines(config)
+    table = result['table']
     for discount in discounts:
-        lines.append(f"## γ = {format_number(discount)}")
-        lines.append("")
-        chosen = selected[selected['discount'] == discount]
-        if chosen.empty:
-            lines.append("**No eligible setting: none is chosen for this γ.**")
-        else:
-            row = chosen.iloc[0]
-            lines.append(f"**Chosen: {_setting_label(row)}** (IQM PHWIS {_format(row['iqm_main_phwis'])}, "
-                         f"seed CI [{_format(row['ci_seeds_low'])}, {_format(row['ci_seeds_high'])}]"
-                         + (f", patient CI [{_format(row['ci_patients_low'])}, {_format(row['ci_patients_high'])}]"
-                            if has_patient_ci else "")
-                         + (f"; doctors' patient CI [{doctors_ci['low']:.4f}, {doctors_ci['high']:.4f}]"
-                            if doctors_ci else "") + ").")
-        lines += ["", "| α | λ | IQM PHWIS [seed 95% CI] | IQM TCVR % | IQM plain WIS | IQM group ESS 2 visits | "
-                  "IQM group ESS 3 visits | eligible | seeds used | diverged seeds |",
-                  "|---|---|---|---|---|---|---|---|---|---|"]
-        rows = table[table['discount'] == discount].sort_values('iqm_main_phwis', ascending=False,
-                                                                na_position="last")
-        for _, row in rows.iterrows():
-            diverged = f"{row['seeds_diverged']} ({row['diverged_runs']})" if row['seeds_diverged'] else "0"
-            lines.append(f"| {format_number(row['cql_alpha'])} | {format_number(row['tier1_weight'])} | "
-                         f"{_format(row['iqm_main_phwis'])} [{_format(row['ci_seeds_low'])}, "
-                         f"{_format(row['ci_seeds_high'])}] | {_format(row['iqm_tcvr_all_visits'], 2)} | "
-                         f"{_format(row['iqm_main_wis'])} | {_format(row['iqm_group_ess_2_visits'], 1)} | "
-                         f"{_format(row['iqm_group_ess_3_visits'], 1)} | {'yes' if row['eligible'] else 'no'} | "
-                         f"{row['seeds_used']} | {diverged} |")
-        lines.append("")
+        lines += [f"## γ = {format_number(discount)}", ""]
+        lines += setting_table_lines(table, discount) + frontier_lines(table, discount)
+    lines += ["## Next step", "",
+              "Figures: runs/selection/plots/frontier_settings_eps*.png (one point per setting), "
+              "frontier_all_evaluations_eps*.png (every validation evaluation).", ""]
+    if result.get('ess_cutoff') is None:
+        lines.append("Set selection.ess_cutoff in configs/train.yaml after reading this report and the plots, "
+                     "then start the script again.")
+    else:
+        lines.append(f"selection.ess_cutoff = {result['ess_cutoff']:g}: see selection_report.md.")
+    return "\n".join(lines) + "\n"
 
-    lines += ["The two confidence intervals answer different questions: the seed CI shows how much the result "
-              "depends on the training seed; the patient CI shows how much it depends on which val patients we "
-              "happen to have.", ""]
+
+def _choice_text(chosen: pd.DataFrame, discount: float) -> str:
+    choice = chosen[chosen['discount'] == discount] if len(chosen) else chosen
+    if choice.empty:
+        return "none"
+    row = choice.iloc[0]
+    return (f"{_setting_label(row)}: PHWIS {_row_text(row, 'phwis', 4)}, ESS {_row_text(row, 'ess', 1)}, "
+            f"group ESS {_row_text(row, 'group_ess', 1)}, TCVR {_row_text(row, 'tcvr', 2)}%")
+
+
+def sweep_lines(sweep: pd.DataFrame, discount: float) -> list[str]:
+    rows = sweep[sweep['discount'] == discount]
+    if rows.empty:
+        return ["No eligible setting: no sweep for this γ.", ""]
+    lines = ["Cutoff sweep (frontier settings only):", "",
+             "| ESS cutoff | chosen | PHWIS | ESS | group ESS | TCVR % |", "|---|---|---|---|---|---|"]
+    for _, row in rows.iterrows():
+        if _is_missing(row['mean_phwis']):
+            lines.append(f"| {row['ess_cutoff']:g} | none | – | – | – | – |")
+        else:
+            lines.append(f"| {row['ess_cutoff']:g} | {_setting_label(row)} | {_row_text(row, 'phwis', 4)} | "
+                         f"{_row_text(row, 'ess', 1)} | {_row_text(row, 'group_ess', 1)} | "
+                         f"{_row_text(row, 'tcvr', 2)} |")
+    return lines + [""]
+
+
+def comparison_lines(result: dict, discounts: list[float], config: dict) -> list[str]:
+    """Main rule vs the outcome-only choice (S7d Part 4.4), as mean ± SD."""
+    selected, outcome_only = result['selected'], result['outcome_only']
+    lines = ["## Main rule vs outcome-only choice", "",
+             f"Outcome-only: the highest mean PHWIS among all settings with at least "
+             f"{minimum_usable_seeds(config)} usable seeds, no TCVR and no ESS condition. Differences are "
+             "outcome-only minus main.", "",
+             "| γ | Main rule | Outcome-only | PHWIS difference | TCVR difference (points) |",
+             "|---|---|---|---|---|"]
+    for discount in discounts:
+        main_choice = selected[selected['discount'] == discount] if len(selected) else selected
+        outcome_choice = outcome_only[outcome_only['discount'] == discount] if len(outcome_only) else outcome_only
+        if main_choice.empty or outcome_choice.empty:
+            phwis_difference = tcvr_difference = "–"
+        else:
+            main_row, outcome_row = main_choice.iloc[0], outcome_choice.iloc[0]
+            phwis_difference = f"{outcome_row['mean_phwis'] - main_row['mean_phwis']:+.4f}"
+            tcvr_difference = f"{outcome_row['mean_tcvr'] - main_row['mean_tcvr']:+.2f}"
+        lines.append(f"| {format_number(discount)} | {_choice_text(selected, discount)} | "
+                     f"{_choice_text(outcome_only, discount)} | {phwis_difference} | {tcvr_difference} |")
+    lines += ["", "The outcome-only column shows what lifting the safety and ESS conditions would buy; it is not "
+              "used for E2–E6.", ""]
+    too_few = result['too_few_seeds']
+    if too_few.empty:
+        lines.append(f"Every setting has at least {minimum_usable_seeds(config)} usable seeds.")
+    else:
+        lines += [f"Settings with fewer than {minimum_usable_seeds(config)} usable seeds (never eligible):", ""]
+        lines += [f"- γ {format_number(row['discount'])}, {_setting_label(row)}: {row['seeds_used']} usable, "
+                  f"{row['diverged_seeds']} diverged, {row['seeds_unfinished']} unfinished"
+                  for _, row in too_few.iterrows()]
+    return lines + [""]
+
+
+def alpha_effect_table(table: pd.DataFrame, discount: float) -> pd.DataFrame:
+    """
+    One row per alpha at this discount: the lambda_1 with the highest mean PHWIS, its mean and SD of PHWIS,
+    TCVR and all-drug agreement and seeds used, and the diverged seeds over every lambda_1 of that alpha.
+    """
+    rows = []
+    for cql_alpha, settings in table[table['discount'] == discount].groupby('cql_alpha', sort=True):
+        scored = settings[settings['mean_phwis'].notna()]
+        best = scored.loc[scored['mean_phwis'].idxmax()] if len(scored) else None
+        row = {"cql_alpha": cql_alpha, "tier1_weight": None if best is None else best['tier1_weight']}
+        for name in ("phwis", "tcvr", "agreement_all_drugs"):
+            for statistic in ("mean", "sd"):
+                row[f"{statistic}_{name}"] = None if best is None else best[f"{statistic}_{name}"]
+        row.update({"seeds_used": 0 if best is None else int(best['seeds_used']),
+                    "diverged_seeds": int(settings['diverged_seeds'].sum()),
+                    "seeds_total": int((settings['seeds_used'] + settings['diverged_seeds']
+                                        + settings['seeds_unfinished']).sum())})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def alpha_effect_lines(table: pd.DataFrame, discounts: list[float]) -> list[str]:
+    """The section 'Effect of α': one small table per discount (S7d Part 4.4), as mean ± SD."""
+    lines = ["## Effect of α", "",
+             "Per γ and α: the λ₁ with the highest mean PHWIS for that α, and its PHWIS, TCVR, all-8-drug agreement "
+             "with the doctors (mean ± SD) and usable seeds. Diverged seeds are counted over every λ₁ of that α.", ""]
+    for discount in discounts:
+        lines += [f"### γ = {format_number(discount)}", "",
+                  "| α | best λ₁ | PHWIS | TCVR % | all-8 agreement % | seeds used (best λ₁) | "
+                  "diverged seeds (all λ₁) |",
+                  "|---|---|---|---|---|---|---|"]
+        for _, row in alpha_effect_table(table, discount).iterrows():
+            best_weight = "–" if _is_missing(row['tier1_weight']) else format_number(row['tier1_weight'])
+            lines.append(f"| {format_number(row['cql_alpha'])} | {best_weight} | {_row_text(row, 'phwis', 4)} | "
+                         f"{_row_text(row, 'tcvr', 2)} | {_row_text(row, 'agreement_all_drugs', 2)} | "
+                         f"{int(row['seeds_used'])} | {int(row['diverged_seeds'])} of {int(row['seeds_total'])} |")
+        lines.append("")
+    return lines
+
+
+def selection_report(result: dict, reference_values: dict, config: dict, discounts: list[float]) -> str:
+    """selection_report.md (Part 6.4): per discount the main choice, Rule B (two bars), the setting table and the cutoff
+    sweep; then the outcome-only comparison, the effect of alpha, the epsilon sensitivity and the diverged runs."""
+    table, selected = result['table'], result['selected']
+    main_epsilon = config['evaluation']['main_epsilon']
+    lines = [f"# E1 selection report (Spec S7e, ε = {main_epsilon:g}, ESS cutoff {result['ess_cutoff']:g})", ""]
+    lines += _not_finished_lines(result)
+    lines += reference_lines(reference_values, config) + formula_lines(config)
+    for discount in discounts:
+        lines += [f"## γ = {format_number(discount)}", ""]
+        main_text = _choice_text(selected, discount)
+        lines.append(f"**Chosen (main rule, ESS ≥ {result['ess_cutoff']:g}): {main_text}**" if main_text != "none"
+                     else f"**No eligible setting with mean ESS ≥ {result['ess_cutoff']:g}: none is chosen.**")
+        lines.append("")
+        for name in ("observed", "softened"):
+            lines.append(f"Rule B, {name} bar ({result['rule_b_bars'][name]:.4f}), reported only: "
+                         f"{_choice_text(result['rule_b'][name], discount)}  ")
+        lines.append("")
+        lines += setting_table_lines(table, discount) + sweep_lines(result['sweep'], discount)
+    lines += comparison_lines(result, discounts, config)
+    lines += alpha_effect_lines(table, discounts)
     lines += ["## ε sensitivity", "",
-              "The same ranking with each ε of the grid (PHWIS at that ε; TCVR does not depend on ε). "
-              "⚠ marks a γ where the chosen setting differs from the main ε.", "",
+              f"The main rule with the same ESS cutoff ({result['ess_cutoff']:g}) and the PHWIS and ESS at each ε "
+              "(TCVR does not depend on ε). The ESS grows with ε, so the cutoff is strictest at small ε. "
+              "⚠ marks a γ where the choice differs from the main ε.", "",
               "| ε | " + " | ".join(f"γ = {format_number(discount)}" for discount in discounts) + " |",
               "|---|" + "---|" * len(discounts)]
-    for key, (_, chosen_at_epsilon) in selection['epsilon_tables'].items():
+    for key, chosen_at_epsilon in result['epsilon_selected'].items():
         cells = []
         for discount in discounts:
-            main_choice = selected[selected['discount'] == discount]
-            choice = chosen_at_epsilon[chosen_at_epsilon['discount'] == discount]
+            main_choice = selected[selected['discount'] == discount] if len(selected) else selected
+            choice = (chosen_at_epsilon[chosen_at_epsilon['discount'] == discount] if len(chosen_at_epsilon)
+                      else chosen_at_epsilon)
             label = "none" if choice.empty else _setting_label(choice.iloc[0])
             main_label = "none" if main_choice.empty else _setting_label(main_choice.iloc[0])
             cells.append(label if label == main_label else f"⚠ {label}")
@@ -348,7 +725,4 @@ def selection_report(selection: dict, reference_values: dict, config: dict, disc
     all_diverged = [name for names in table['diverged_runs'] for name in names.split(";") if name]
     lines += ["", "## Diverged runs", ""]
     lines += [f"- {name}" for name in all_diverged] or ["None."]
-    unfinished = int(table['seeds_unfinished'].sum())
-    if unfinished:
-        lines += ["", f"**{unfinished} E1 runs are not finished; they are not used.**"]
     return "\n".join(lines) + "\n"

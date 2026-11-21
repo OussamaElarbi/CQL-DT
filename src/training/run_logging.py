@@ -2,8 +2,8 @@
 Config loading, run folders and the runs index (Spec S7 Part 8).
 
 runs/<run_name>/ holds run_config.yaml, train_metrics.csv,
-validation_metrics.csv, patient_log_weights_main_epsilon.npz (S7c),
-checkpoints/latest.pt, checkpoints/best.pt and run_summary.json. runs/runs_index.csv is rebuilt from every
+validation_metrics.csv, checkpoints/latest.pt, checkpoints/best.pt and
+run_summary.json (S7e: no patient log-weight file). runs/runs_index.csv is rebuilt from every
 run_summary.json (rebuild_runs_index), never appended to, so restarted runs
 are safe.
 
@@ -30,8 +30,10 @@ from src.transitions.builder import META_NAME, PROJECT_ROOT, sha256_file
 FINAL_STATUSES = ("completed", "diverged", "stopped_no_improvement")
 LINK_VARIANTS = ("main", "S2", "S3")
 SAMPLERS = ("rule_firing_half", "uniform")
+TIER2_VARIANTS = ("main", "run2", "run3")
+DEFAULT_TIER2_VARIANT = "main"                       # run lists, run configs and indexes written before S7d
 RUN_SETTING_COLUMNS = ["run_name", "experiment", "cql_alpha", "tier1_weight", "discount", "seed", "sampler",
-                       "link_variant"]
+                       "link_variant", "tier2_variant"]
 
 
 # ---------------------------------------------------------------- config
@@ -88,6 +90,29 @@ def transitions_hashes(config: dict) -> dict:
     """input_sha256 and transitions_sha256 from the current transitions_meta.json."""
     meta = transitions_meta(config)
     return {"input_sha256": meta['input_sha256'], "transitions_sha256": meta['transitions_sha256']}
+
+
+def tier2_variant_of(run_settings: dict) -> str:
+    """
+    The Tier-2 scoring a run trains on (S7d, E6): run_settings['tier2_variant'], or 'main' if the key is
+    missing or empty (a run list, run_config.yaml or run_summary.json written before S7d).
+    """
+    variant = run_settings.get('tier2_variant')
+    if variant is None or (isinstance(variant, float) and np.isnan(variant)) or str(variant) == "":
+        return DEFAULT_TIER2_VARIANT
+    return str(variant)
+
+
+def with_tier2_variant(table: pd.DataFrame) -> pd.DataFrame:
+    """table with a tier2_variant column: added after link_variant if missing, empty cells filled with 'main'."""
+    table = table.copy()
+    if 'tier2_variant' not in table.columns:
+        position = (list(table.columns).index('link_variant') + 1 if 'link_variant' in table.columns
+                    else len(table.columns))
+        table.insert(position, 'tier2_variant', DEFAULT_TIER2_VARIANT)
+    else:
+        table['tier2_variant'] = table['tier2_variant'].fillna(DEFAULT_TIER2_VARIANT).astype(str)
+    return table
 
 
 def epsilon_key(epsilon: float) -> str:
@@ -154,10 +179,19 @@ def write_run_config(run_dir: Path, run_settings: dict, config: dict, behaviour_
 
 
 def check_run_config_matches(run_dir: Path, config: dict, behaviour_policy_hashes: dict,
-                             sampler_summary: list[dict]) -> None:
-    """Raise ValueError if a resumed run's data, behaviour policy or sampler slot table changed since it started."""
+                             sampler_summary: list[dict], run_settings: dict | None = None) -> None:
+    """
+    Raise ValueError if a resumed run's data, behaviour policy, sampler slot table or (when run_settings is
+    given) Tier-2 training variant changed since it started. A run_config.yaml without tier2_variant means
+    'main'.
+    """
     with open(run_dir / "run_config.yaml") as file:
         record = yaml.safe_load(file)
+    if run_settings is not None:
+        recorded_variant = tier2_variant_of(record.get('run_settings', {}))
+        if recorded_variant != tier2_variant_of(run_settings):
+            raise ValueError(f"{run_dir.name}: started with tier2_variant {recorded_variant!r}, now "
+                             f"{tier2_variant_of(run_settings)!r}; delete the run folder to restart it.")
     if record['transitions_hashes'] != transitions_hashes(config):
         raise ValueError(f"{run_dir.name}: the transitions changed since this run started; "
                          "delete the run folder to restart it.")
@@ -209,55 +243,6 @@ def truncate_log_after_step(path: Path, last_step: int) -> None:
         writer.writerows(kept)
 
 
-class PatientLogWeightsLog:
-    """
-    patient_log_weights_main_epsilon.npz (S7c Part 3.2): arrays 'steps' [evaluations] and 'log_weights'
-    [evaluations, val patients] float32, the main-epsilon truncated patient log weights of every evaluation in
-    sorted patient order. Rewritten after each append so the file is complete at any time.
-    """
-
-    FILE_NAME = "patient_log_weights_main_epsilon.npz"
-
-    def __init__(self, path: Path):
-        self.path = Path(path)
-        self.steps, self.log_weights = self._read()
-
-    def _read(self) -> tuple[list[int], list[np.ndarray]]:
-        if not self.path.exists():
-            return [], []
-        with np.load(self.path) as saved:
-            return [int(step) for step in saved['steps']], list(saved['log_weights'].astype(np.float32))
-
-    def _write(self) -> None:
-        temporary_path = self.path.with_suffix(".tmp.npz")
-        np.savez(temporary_path, steps=np.asarray(self.steps, dtype=np.int64),
-                 log_weights=(np.stack(self.log_weights) if self.log_weights
-                              else np.zeros((0, 0), dtype=np.float32)).astype(np.float32))
-        temporary_path.replace(self.path)
-
-    def append(self, step: int, log_weights: np.ndarray) -> None:
-        self.steps.append(int(step))
-        self.log_weights.append(np.asarray(log_weights, dtype=np.float32))
-        self._write()
-
-    def truncate_after_step(self, last_step: int) -> None:
-        """Keep the rows with step <= last_step (the resume point), as truncate_log_after_step does for CSVs."""
-        kept = [position for position, step in enumerate(self.steps) if step <= last_step]
-        self.steps = [self.steps[position] for position in kept]
-        self.log_weights = [self.log_weights[position] for position in kept]
-        if self.path.exists():
-            self._write()
-
-
-def read_patient_log_weights(run_dir: Path) -> tuple[np.ndarray, np.ndarray]:
-    """(steps [E], log_weights [E, P]) of a run; raises FileNotFoundError if the run has none."""
-    path = Path(run_dir) / PatientLogWeightsLog.FILE_NAME
-    if not path.exists():
-        raise FileNotFoundError(f"{path} is missing: the run was trained without save_patient_log_weights.")
-    with np.load(path) as saved:
-        return saved['steps'].copy(), saved['log_weights'].astype(np.float64)
-
-
 # ---------------------------------------------------------------- runs index
 
 def _flatten_summary(summary: dict) -> dict:
@@ -278,17 +263,25 @@ def rebuild_runs_index(runs_dir: str | Path) -> pd.DataFrame:
     Scan every runs/<run_name>/run_summary.json and write runs/runs_index.csv.
 
     One row per run: the run settings, then the summary values (nested
-    per-epsilon dicts flattened as <key>_<epsilon key>). Returns the table.
+    per-epsilon dicts flattened as <key>_<epsilon key>). A run finished
+    before S7d has no tier2_variant in its summary: 'main' is filled in.
+    Returns the table.
     """
     runs_dir = project_path(runs_dir)
     rows = [_flatten_summary(json.loads(path.read_text())) for path in sorted(runs_dir.glob("*/run_summary.json"))]
     index = pd.DataFrame(rows)
     if not index.empty:
+        index = with_tier2_variant(index)
         leading = [column for column in RUN_SETTING_COLUMNS if column in index.columns]
         index = index[leading + [column for column in index.columns if column not in leading]]
     runs_dir.mkdir(parents=True, exist_ok=True)
     index.to_csv(runs_dir / "runs_index.csv", index=False)
     return index
+
+
+def read_runs_index(path: str | Path) -> pd.DataFrame:
+    """A saved runs_index.csv; an index written before S7d (no tier2_variant column) gets 'main'."""
+    return with_tier2_variant(pd.read_csv(project_path(path)))
 
 
 def file_hashes(paths: dict[str, Path]) -> dict[str, str]:

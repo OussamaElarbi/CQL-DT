@@ -17,15 +17,20 @@ runs/<run_name>/ (run_logging documents the files):
    and the divergence check (T9): |mean Q(s, a^clin)| above
    q_value_bound(discount, longest train stay) on consecutive log rows.
 5. Every evaluate_every_steps: evaluate_checkpoint on val, one
-   validation_metrics.csv row, the main-epsilon patient log weights
-   appended to patient_log_weights_main_epsilon.npz (S7c), best.pt on a
-   main-epsilon PHWIS improvement, patience (T9).
+   validation_metrics.csv row, best.pt on a main-epsilon PHWIS
+   improvement, patience (T9: patience_evaluations without improvement).
 6. End: run_summary.json and runs_index.csv.
 
 The training reward (T2) is computed once for every train row and indexed
 per batch; done flags and sample weights follow the link variant (T12):
 main = done and weight 1, S2 = done and link_loss_weight, S3 =
 done_cut_at_link and weight 1.
+
+The Tier-2 part of the training reward is tier2_<tier2_variant> of the run
+(S7d): 'main' everywhere except E6 (run2, run3). E6 changes the training
+reward only; every model is scored on the same yardstick (V1): PHWIS,
+plain WIS and the reference values keep using tier2_main, and so do the
+sampler strata (the readmission label is the same whatever the scoring).
 """
 
 from __future__ import annotations
@@ -42,19 +47,20 @@ import torch
 
 from src.action_space import ACTION_COLS
 from src.training.behaviour_policy import behaviour_policy_hashes, load_behaviour_probabilities
-from src.training.evaluation import PATIENT_LOG_WEIGHTS_KEY, evaluate_checkpoint, load_validation_cohort
+from src.training.evaluation import evaluate_checkpoint, load_validation_cohort
 from src.training.losses import cql_penalty_per_drug, q_of_doctor_action, td_loss, td_target, training_reward
 from src.training.networks import FactoredQNetwork
 from src.training.run_logging import (
     FINAL_STATUSES,
     LINK_VARIANTS,
+    TIER2_VARIANTS,
     CsvLog,
-    PatientLogWeightsLog,
     check_run_config_matches,
     epsilon_key,
     read_run_summary,
     rebuild_runs_index,
     run_directory,
+    tier2_variant_of,
     transitions_meta,
     truncate_log_after_step,
     write_run_config,
@@ -69,7 +75,8 @@ TRAIN_METRIC_COLUMNS = (["step", "td_loss", "cql_penalty_total"] + [f"cql_penalt
                         + [f"q_margin_{drug}" for drug in DRUGS]
                         + ["gradient_norm", "seconds_per_step"])
 TIMING_SETTINGS = {"run_name": "timing", "experiment": "timing", "cql_alpha": 1.0, "tier1_weight": 0.5,
-                   "discount": 0.99, "seed": 0, "sampler": "rule_firing_half", "link_variant": "main"}
+                   "discount": 0.99, "seed": 0, "sampler": "rule_firing_half", "link_variant": "main",
+                   "tier2_variant": "main"}
 
 
 # ---------------------------------------------------------------- inputs and settings
@@ -105,7 +112,11 @@ def load_run_inputs(config: dict) -> RunInputs:
 
 
 def normalise_run_settings(run_settings: dict) -> dict:
-    """Run-list row -> typed settings (floats, int seed, str names); raises on an unknown variant."""
+    """
+    Run-list row -> typed settings (floats, int seed, str names); raises on an unknown variant.
+
+    A row without tier2_variant (a run list written before S7d) means 'main'.
+    """
     settings = {
         "run_name": str(run_settings['run_name']),
         "experiment": str(run_settings['experiment']),
@@ -115,9 +126,12 @@ def normalise_run_settings(run_settings: dict) -> dict:
         "seed": int(run_settings['seed']),
         "sampler": str(run_settings['sampler']),
         "link_variant": str(run_settings['link_variant']),
+        "tier2_variant": tier2_variant_of(run_settings),
     }
     if settings['link_variant'] not in LINK_VARIANTS:
         raise ValueError(f"Unknown link_variant {settings['link_variant']!r}: expected one of {LINK_VARIANTS}.")
+    if settings['tier2_variant'] not in TIER2_VARIANTS:
+        raise ValueError(f"Unknown tier2_variant {settings['tier2_variant']!r}: expected one of {TIER2_VARIANTS}.")
     return settings
 
 
@@ -173,8 +187,22 @@ def build_agent(state_size: int, config: dict, device: torch.device) -> Agent:
 
 
 def training_tensors(train_data: dict, run_settings: dict, config: dict, device: torch.device) -> dict:
-    """Train arrays on the device: states, next states, doctor levels, rewards (T2), done flags and weights (T12)."""
-    tier2 = train_data[f"tier2_{config['reward']['tier2_variant']}"].astype(np.float32)
+    """
+    Train arrays on the device: states, next states, doctor levels, rewards (T2), done flags and weights (T12).
+
+    The reward uses tier2_<run_settings['tier2_variant']> of train.npz ('main' if the run has none).
+    E6 changes the training reward only; every model is scored on the same yardstick (V1).
+
+    Raises
+    ------
+    KeyError
+        If train.npz has no tier2_<variant> array.
+    """
+    tier2_array_name = f"tier2_{tier2_variant_of(run_settings)}"
+    if tier2_array_name not in train_data:
+        raise KeyError(f"train.npz has no {tier2_array_name!r} array: tier2_variant "
+                       f"{tier2_variant_of(run_settings)!r} was not built (transitions.yaml tier2_variants).")
+    tier2 = train_data[tier2_array_name].astype(np.float32)
     rewards = training_reward(train_data['tier1'].astype(np.float32), tier2, run_settings['tier1_weight'],
                               config['reward']['tier1_scale']).astype(np.float32)
     link_variant = run_settings['link_variant']
@@ -343,7 +371,8 @@ def summarise_run(run_settings: dict, progress: Progress, status: str, validatio
                   reason: str | None = None) -> dict:
     """
     run_summary.json (Part 7.7, S7c Part 3.3): status, steps, best step, last-N means of PHWIS (the
-    score), plain WIS and ESS (secondary), the 2- and 3-visit group ESS and TCVR, the divergence bound,
+    score), plain WIS, ESS and the group ESS total (S7e-A) (secondary), the 2- and 3-visit group ESS and TCVR,
+    the divergence bound,
     and the truncated patients (last-N mean), truncated_by_stay_length, phwis_groups and the share of
     patients in groups with ESS < 2 (last evaluation) at the main epsilon.
     """
@@ -373,6 +402,7 @@ def summarise_run(run_settings: dict, progress: Progress, status: str, validatio
         "score_main_phwis": last_mean(f"phwis_{main_key}"),
         "score_main_wis": last_mean(f"wis_{main_key}"),
         "score_main_ess": last_mean(f"ess_{main_key}"),
+        "score_main_group_ess_total": last_mean(f"group_ess_total_{main_key}"),
         "score_group_ess_2_visits": last_mean(f"group_ess_2_visits_{main_key}"),
         "score_group_ess_3_visits": last_mean(f"group_ess_3_visits_{main_key}"),
         "last_share_of_patients_in_groups_with_ess_below_2": last_value(
@@ -389,6 +419,8 @@ def summarise_run(run_settings: dict, progress: Progress, status: str, validatio
                       for epsilon in evaluation['epsilon_grid']},
         "score_ess": {epsilon_key(epsilon): last_mean(f"ess_{epsilon_key(epsilon)}")
                       for epsilon in evaluation['epsilon_grid']},
+        "score_group_ess_total": {epsilon_key(epsilon): last_mean(f"group_ess_total_{epsilon_key(epsilon)}")
+                                  for epsilon in evaluation['epsilon_grid']},
         "score_evaluations": int(len(last)),
         "run_seconds": progress.run_seconds,
         "device": device.type,
@@ -410,7 +442,8 @@ def train_run(run_settings: dict, config: dict, inputs: RunInputs | None = None,
     ----------
     run_settings : dict
         One run-list row (run_plan): run_name, experiment, cql_alpha,
-        tier1_weight, discount, seed, sampler, link_variant.
+        tier1_weight, discount, seed, sampler, link_variant,
+        tier2_variant (optional, 'main' if missing).
     config : dict
         load_train_config.
     inputs : RunInputs, optional
@@ -451,11 +484,10 @@ def train_run(run_settings: dict, config: dict, inputs: RunInputs | None = None,
     train_log_path, validation_log_path = run_dir / "train_metrics.csv", run_dir / "validation_metrics.csv"
     policy_hashes = behaviour_policy_hashes(config)
     if latest_path.exists():
-        check_run_config_matches(run_dir, config, policy_hashes, sampler_summary)
+        check_run_config_matches(run_dir, config, policy_hashes, sampler_summary, run_settings)
         progress = load_latest_checkpoint(latest_path, agent, sampler, window, device)
         truncate_log_after_step(train_log_path, progress.step)
         truncate_log_after_step(validation_log_path, progress.step)
-        PatientLogWeightsLog(run_dir / PatientLogWeightsLog.FILE_NAME).truncate_after_step(progress.step)
         print(f"{run_settings['run_name']}: resuming from step {progress.step}.")
     else:
         if run_dir.exists():                         # stopped before the first checkpoint: start clean
@@ -465,6 +497,9 @@ def train_run(run_settings: dict, config: dict, inputs: RunInputs | None = None,
                          inputs.longest_train_stay, bound)
         progress = Progress()
     print(f"sampler {run_settings['sampler']}:\n{format_sampler_summary(sampler_summary, training['batch_size'])}")
+    print(f"training reward: {run_settings['tier1_weight']:g} x tier1 / {config['reward']['tier1_scale']:g} + "
+          f"{1.0 - run_settings['tier1_weight']:g} x tier2_{run_settings['tier2_variant']}; "
+          f"evaluation returns: tier2_{config['reward']['tier2_variant']}")
     print(f"divergence bound: |mean Q(s, a^clin)| > {bound:.4g} "
           f"(gamma {run_settings['discount']:g}, longest train stay {inputs.longest_train_stay} visits)")
 
@@ -492,8 +527,6 @@ def _training_loop(agent, tensors, sampler, window, progress, run_settings, conf
     checkpoint_dir = run_dir / "checkpoints"
     train_log = CsvLog(run_dir / "train_metrics.csv", TRAIN_METRIC_COLUMNS)
     validation_log = None
-    patient_log_weights = (PatientLogWeightsLog(run_dir / PatientLogWeightsLog.FILE_NAME)
-                           if evaluation.get('save_patient_log_weights', True) else None)
     write_run_summary(run_dir, {"run_settings": run_settings, "status": "running", "steps_done": progress.step})
 
     window_start_time = time.perf_counter()
@@ -533,9 +566,6 @@ def _training_loop(agent, tensors, sampler, window, progress, run_settings, conf
                 metrics = evaluate_checkpoint(agent.q_network, inputs.validation_data, inputs.behaviour_probabilities,
                                               inputs.cohort_rows, inputs.rule_settings, config)
                 progress.last_evaluation_seconds = time.perf_counter() - evaluation_start
-                main_log_weights = metrics.pop(PATIENT_LOG_WEIGHTS_KEY)
-                if patient_log_weights is not None:
-                    patient_log_weights.append(step, main_log_weights)
                 row = {"step": step, **metrics}
                 if validation_log is None:
                     validation_log = CsvLog(run_dir / "validation_metrics.csv", list(row))
@@ -550,8 +580,7 @@ def _training_loop(agent, tensors, sampler, window, progress, run_settings, conf
                 else:
                     progress.evaluations_without_improvement += 1
                 print(f"  eval step {step}: PHWIS {main_phwis:.4f} | WIS {main_wis:.4f} | ESS {main_ess:.1f} | "
-                      f"group ESS 2/3 visits {metrics[f'group_ess_2_visits_{main_key}']:.1f}/"
-                      f"{metrics[f'group_ess_3_visits_{main_key}']:.1f} | "
+                      f"group ESS {metrics[f'group_ess_total_{main_key}']:.1f} | "
                       f"TCVR {metrics['tcvr_all_visits']:.2f}% | agreement {metrics['agreement_all_drugs']:.1f}% "
                       f"| {progress.last_evaluation_seconds:.1f}s")
                 window_start_time = time.perf_counter()

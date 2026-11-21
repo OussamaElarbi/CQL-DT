@@ -1,5 +1,6 @@
 """
-Validation metrics for a Q-network checkpoint (Spec S7 Part 6, revised by S7a Part 5 and S7c Part 2; V1-V9).
+Validation metrics for a Q-network checkpoint (Spec S7 Part 6, revised by S7a Part 5, S7c Part 2 and S7e Parts
+3-5; V1-V9).
 
 Every function takes NumPy arrays in the val .npz row order (sorted by
 patient, then visit). Units: agreement, recommended level shares and TCVR
@@ -18,7 +19,14 @@ fractions in [0, 1].
   Ionides cap tau = (mean untruncated weight) x sqrt(number of patients)
   (V8, S7a). The main yardstick is the per-horizon WIS of Doroudi et al.
   (2018), which groups the patients by their exact number of visits (V1,
-  S7c); plain WIS and ESS are logged as secondary.
+  S7c); plain WIS and ESS are logged as secondary, with the weight sums
+  sum w and sum w^2 behind the ESS (S7e, R-D20).
+- Group ESS (S7e-A): the sum over stay-length groups of each group's ESS,
+  logged at every epsilon next to the plain ESS; reported, never a cutoff.
+- Reference values (S7e, R-D5 and R-D14; S7e-A): the doctors' plain mean
+  return and TCVR, and the doctors' softened policy: their recorded levels
+  evaluated with the same softened estimator as the agent at every epsilon
+  (Nambiar et al. 2023, section 5.3). No confidence intervals (R-D3).
 """
 
 from __future__ import annotations
@@ -278,43 +286,6 @@ def per_horizon_wis(truncated_log_weights: np.ndarray, returns: np.ndarray, stay
     return {"phwis": float(phwis), "groups": groups}
 
 
-def per_horizon_wis_of_rows(log_weight_rows: np.ndarray, returns: np.ndarray, stay_lengths: np.ndarray) -> np.ndarray:
-    """
-    PHWIS of several weight vectors at once: log_weight_rows [rows, P] -> [rows] (the patient bootstrap).
-
-    Same formula as per_horizon_wis (the groups come from stay_lengths, the
-    patients may be a resample with repeats). Each row is one evaluation.
-    """
-    log_weight_rows = np.asarray(log_weight_rows, dtype=np.float64)
-    returns = np.asarray(returns, dtype=np.float64)
-    stay_lengths = np.asarray(stay_lengths)
-    order = np.argsort(stay_lengths, kind="stable")
-    sorted_lengths = stay_lengths[order]
-    group_starts = np.flatnonzero(np.r_[True, sorted_lengths[1:] != sorted_lengths[:-1]])
-    group_sizes = np.diff(np.r_[group_starts, len(order)])
-    sorted_log_weights = log_weight_rows[:, order]
-    group_maxima = np.maximum.reduceat(sorted_log_weights, group_starts, axis=1)
-    weights = np.exp(sorted_log_weights - np.repeat(group_maxima, group_sizes, axis=1))
-    total_weights = np.add.reduceat(weights, group_starts, axis=1)
-    weighted_returns = np.add.reduceat(weights * returns[order], group_starts, axis=1)
-    if not (total_weights > 0).all():
-        raise ValueError("per_horizon_wis_of_rows: a group's weights underflow to 0.")
-    shares = group_sizes / len(order)
-    return (shares * weighted_returns / total_weights).sum(axis=1)
-
-
-def patient_bootstrap_indices(number_of_patients: int, resamples: int, seed: int) -> np.ndarray:
-    """[resamples, number_of_patients] patient indices drawn with replacement (V9, the patient bootstrap)."""
-    generator = np.random.default_rng(seed)
-    return generator.integers(0, number_of_patients, size=(resamples, number_of_patients))
-
-
-def percentile_interval(values: np.ndarray, level: float = 0.95) -> tuple[float, float]:
-    """The (1 - level) / 2 and 1 - (1 - level) / 2 percentiles of bootstrap values."""
-    tail = (1.0 - level) / 2 * 100
-    return float(np.percentile(values, tail)), float(np.percentile(values, 100 - tail))
-
-
 def weighted_importance_sampling(weights: np.ndarray, returns: np.ndarray) -> float:
     """WIS = sum(w * G) / sum(w); NaN if every weight is 0."""
     total_weight = float(np.sum(weights))
@@ -325,6 +296,23 @@ def effective_sample_size(weights: np.ndarray) -> float:
     """ESS = (sum w)^2 / sum w^2; 0 if every weight is 0."""
     sum_of_squares = float(np.sum(np.square(weights)))
     return float(np.sum(weights) ** 2 / sum_of_squares) if sum_of_squares > 0 else 0.0
+
+
+def _log_sum_exp(values: np.ndarray) -> float:
+    largest = float(np.max(values))
+    return largest + float(np.log(np.exp(values - largest).sum()))
+
+
+def weight_sums(log_weights: np.ndarray) -> tuple[float, float]:
+    """
+    (sum w, sum w^2) of the weights exp(log_weights), on their real scale (S7e, R-D20).
+
+    Computed in log space; ESS = (sum w)^2 / sum w^2 (Elvira et al. 2022).
+    A sum above the float64 range is returned as inf.
+    """
+    log_weights = np.asarray(log_weights, dtype=np.float64)
+    with np.errstate(over="ignore"):
+        return float(np.exp(_log_sum_exp(log_weights))), float(np.exp(_log_sum_exp(2.0 * log_weights)))
 
 
 def fully_concordant_patients(agent_levels: np.ndarray, doctor_levels: np.ndarray,
@@ -343,8 +331,12 @@ def truncated_by_stay_length(is_truncated: np.ndarray, visit_counts: np.ndarray)
     return ";".join(f"{visits}:{patients}" for visits, patients in sorted(counts.items()))
 
 
-PATIENT_LOG_WEIGHTS_KEY = "patient_log_weights"      # main-epsilon truncated log weights, not a CSV column
-GROUP_ESS_LENGTHS = (2, 3)                            # group ESS columns reported for the plots
+GROUP_ESS_LENGTHS = (2, 3)                            # group ESS columns, logged only (S7e: not shown)
+
+
+def group_ess_total(groups: dict) -> float:
+    """Group ESS (S7e-A): the sum over the stay-length groups of per_horizon_wis of each group's ESS."""
+    return float(sum(group['group_ess'] for group in groups.values()))
 
 
 def phwis_groups_text(groups: dict) -> str:
@@ -356,27 +348,42 @@ def phwis_groups_text(groups: dict) -> str:
 def estimates_from_log_weights(log_weights: np.ndarray, returns: np.ndarray, stay_lengths: np.ndarray,
                                with_main_extras: bool = False) -> dict:
     """
-    PHWIS, WIS, ESS and the truncation summary from untruncated log weights (S7a Part 5.1, S7c Part 2.2).
+    PHWIS, WIS, ESS, the weight sums and the truncation summary from untruncated log weights (S7a Part 5.1,
+    S7c Part 2.2, S7e Part 4).
 
     The Ionides cap is applied to all patients, before grouping. For the
     plain WIS the largest truncated log weight is subtracted before
     exponentiating: WIS, ESS and the largest weight share do not change
     when every weight is multiplied by the same number, and this avoids
-    overflow.
+    overflow. sum_weights and sum_squared_weights are the sums of the
+    truncated weights on their real scale (weight_sums), so ess =
+    sum_weights ** 2 / sum_squared_weights. group_ess_total is the sum of
+    the stay-length groups' ESS from the same truncated weights (S7e-A).
 
     with_main_extras (the main epsilon) adds group_ess_<l>_visits for l in
     GROUP_ESS_LENGTHS, share_of_patients_in_groups_with_ess_below_2 (% of
-    patients), phwis_groups (text), truncated_by_stay_length (text) and
-    PATIENT_LOG_WEIGHTS_KEY (the truncated log weights, [P] float64).
+    patients), phwis_groups (text) and truncated_by_stay_length (text).
     """
     truncated_log_weights, log_cap, is_truncated = ionides_truncation(log_weights)
     per_horizon = per_horizon_wis(truncated_log_weights, returns, stay_lengths)
     weights = np.exp(truncated_log_weights - truncated_log_weights.max())
     total_weight = float(weights.sum())
+    sum_weights, sum_squared_weights = weight_sums(truncated_log_weights)
     estimates = {
         "phwis": per_horizon['phwis'],
         "wis": weighted_importance_sampling(weights, returns),
         "ess": effective_sample_size(weights),
+        "sum_weights": sum_weights,
+        "sum_squared_weights": sum_squared_weights,
+        # Group ESS (S7e-A, A3): sum over stay-length groups of each group's ESS, (sum w)^2 / sum w^2 within the group.
+        # Reported next to the plain ESS because PHWIS (Doroudi et al. 2018) normalises the weights WITHIN each group,
+        # while the plain ESS pools ALL patients: a few long-stay patients with large weights make the plain ESS small
+        # even when every group's average rests on many equally weighted patients (weights [1, 1, 1] in one group and
+        # [100] in another: plain ESS 1.06, group ESS 3 + 1 = 4). The selection cutoff stays on the plain ESS, which
+        # Sun & Tang (2025) pair with PHWIS. Weakness (A4): every non-empty group adds at least 1 (one patient alone has
+        # ESS = w^2 / w^2 = 1), so the group ESS is never below the number of groups (16 on val); it is a reported
+        # check, never the cutoff. Group ESS: author's judgement, no published source.
+        "group_ess_total": group_ess_total(per_horizon['groups']),
         "largest_weight_share": float(weights.max() / total_weight) if total_weight > 0 else float("nan"),
         "truncated_share": float(is_truncated.mean()),
         "truncated_patients": int(is_truncated.sum()),
@@ -391,16 +398,15 @@ def estimates_from_log_weights(log_weights: np.ndarray, returns: np.ndarray, sta
                                                                           / len(truncated_log_weights) * 100)
         estimates['phwis_groups'] = phwis_groups_text(groups)
         estimates['truncated_by_stay_length'] = truncated_by_stay_length(is_truncated, stay_lengths)
-        estimates[PATIENT_LOG_WEIGHTS_KEY] = truncated_log_weights
     return estimates
 
 
 def off_policy_estimates(agent_levels: np.ndarray, validation_data: dict, behaviour_probabilities: np.ndarray,
                          epsilon: float, config: dict, with_main_extras: bool = False) -> dict:
     """
-    phwis, wis, ess, largest_weight_share, truncated_share, truncated_patients and log_ionides_cap of one
-    epsilon; with_main_extras (the main epsilon) adds the group ESS values, phwis_groups,
-    truncated_by_stay_length and the patient log weights (estimates_from_log_weights).
+    phwis, wis, ess, sum_weights, sum_squared_weights, group_ess_total, largest_weight_share, truncated_share,
+    truncated_patients and log_ionides_cap of one epsilon (after the Ionides cap); with_main_extras (the main
+    epsilon) adds the group ESS values, phwis_groups and truncated_by_stay_length (estimates_from_log_weights).
     """
     evaluation = config['evaluation']
     returns = patient_returns(validation_data[f"tier2_{config['reward']['tier2_variant']}"],
@@ -432,6 +438,7 @@ def evaluate_levels(agent_levels: np.ndarray, validation_data: dict, behaviour_p
     level_names = config['loaded']['transitions']['preprocess']['action_space']['status_levels']
     doctor_levels = validation_data['action']
     main_epsilon = config['evaluation']['main_epsilon']
+    skipped = () if config['evaluation'].get('log_weight_sums', True) else ("sum_weights", "sum_squared_weights")
     metrics: dict = {}
     for drug, value in agreement_by_drug(agent_levels, doctor_levels).items():
         metrics[f"agreement_{drug}"] = value
@@ -449,8 +456,8 @@ def evaluate_levels(agent_levels: np.ndarray, validation_data: dict, behaviour_p
         estimates = off_policy_estimates(agent_levels, validation_data, behaviour_probabilities, epsilon, config,
                                          with_main_extras=(epsilon == main_epsilon))
         for name, value in estimates.items():
-            metrics[PATIENT_LOG_WEIGHTS_KEY if name == PATIENT_LOG_WEIGHTS_KEY else f"{name}_{epsilon_key(epsilon)}"] \
-                = value
+            if name not in skipped:
+                metrics[f"{name}_{epsilon_key(epsilon)}"] = value
     return metrics
 
 
@@ -464,14 +471,16 @@ def evaluate_checkpoint(q_network: torch.nn.Module, validation_data: dict, behav
     level); tcvr_all_visits, tcvr_first_visits, tcvr_<rule>;
     fully_concordant_patients (does not depend on epsilon); and for every
     epsilon in evaluation.epsilon_grid: phwis_eps<e>, wis_eps<e>,
-    ess_eps<e>, largest_weight_share_eps<e>, truncated_share_eps<e>,
-    truncated_patients_eps<e>, log_ionides_cap_eps<e>; for the main
-    epsilon also group_ess_2_visits_eps<e>, group_ess_3_visits_eps<e>,
+    ess_eps<e>, sum_weights_eps<e> and sum_squared_weights_eps<e> (when
+    evaluation.log_weight_sums is true), group_ess_total_eps<e> (S7e-A),
+    largest_weight_share_eps<e>,
+    truncated_share_eps<e>, truncated_patients_eps<e>,
+    log_ionides_cap_eps<e>; for the main epsilon also
+    group_ess_2_visits_eps<e>, group_ess_3_visits_eps<e>,
     share_of_patients_in_groups_with_ess_below_2_eps<e>,
-    phwis_groups_eps<e>, truncated_by_stay_length_eps<e>, and the key
-    PATIENT_LOG_WEIGHTS_KEY with the truncated patient log weights (the
-    trainer removes it before writing the CSV row). The main epsilon gives
-    the columns used for selection.
+    phwis_groups_eps<e> and truncated_by_stay_length_eps<e> (logged, not
+    shown in reports). The main epsilon gives the columns used for
+    selection.
     """
     agent_levels = greedy_levels(q_values_of(q_network, validation_data['state']))
     return evaluate_levels(agent_levels, validation_data, behaviour_probabilities, cohort_rows, rule_settings,
@@ -483,8 +492,8 @@ def evaluate_checkpoint(q_network: torch.nn.Module, validation_data: dict, behav
 def doctors_reference_values(validation_data: dict, behaviour_probabilities: np.ndarray, cohort_rows: pd.DataFrame,
                              rule_settings: dict, config: dict, train_data: dict) -> dict:
     """
-    The doctors' val values (Part 12): counts, mean return, PHWIS, WIS and ESS with pi_soft = pi_beta, TCVR,
-    level shares, and a patient bootstrap 95% CI of the mean return (V9).
+    The doctors' val values (Part 12, S7e R-D5): counts, mean return, PHWIS, WIS and ESS with pi_soft =
+    pi_beta, TCVR and level shares. Single numbers, no confidence interval (R-D3).
 
     With pi_soft = pi_beta every weight is 1, so none is truncated, each
     group WIS is the group's mean return, and PHWIS = WIS = the mean return.
@@ -498,11 +507,8 @@ def doctors_reference_values(validation_data: dict, behaviour_probabilities: np.
     lengths = stay_lengths(validation_data['patient_nbr'])
     log_weights, _ = patient_weights(behaviour_probabilities, behaviour_probabilities, doctor_levels,
                                      validation_data['patient_nbr'])
-    estimates = estimates_from_log_weights(log_weights, returns, lengths, with_main_extras=True)
-    per_horizon = per_horizon_wis(estimates[PATIENT_LOG_WEIGHTS_KEY], returns, lengths)
-    resamples = patient_bootstrap_indices(len(returns), evaluation['patient_bootstrap_resamples'],
-                                          evaluation['patient_bootstrap_seed'])
-    ci_low, ci_high = percentile_interval(returns[resamples].mean(axis=1))
+    estimates = estimates_from_log_weights(log_weights, returns, lengths)
+    per_horizon = per_horizon_wis(ionides_truncation(log_weights)[0], returns, lengths)
     violation_rates = tcvr(cohort_rows, doctor_levels, rule_settings, level_names)
     return {
         "validation_patients": int(len(returns)),
@@ -516,9 +522,6 @@ def doctors_reference_values(validation_data: dict, behaviour_probabilities: np.
                                        for length, group in per_horizon['groups'].items()},
         "doctors_patients_by_stay_length": {str(length): group['patients']
                                             for length, group in per_horizon['groups'].items()},
-        "doctors_patient_bootstrap_ci": {"low": ci_low, "high": ci_high,
-                                         "resamples": evaluation['patient_bootstrap_resamples'],
-                                         "seed": evaluation['patient_bootstrap_seed']},
         "tcvr_all_visits": violation_rates['tcvr_all_visits'],
         "tcvr_first_visits": violation_rates['tcvr_first_visits'],
         "tcvr_per_rule": violation_rates['tcvr_per_rule'],
@@ -528,27 +531,33 @@ def doctors_reference_values(validation_data: dict, behaviour_probabilities: np.
     }
 
 
-def doctor_copying_reference_values(validation_data: dict, behaviour_probabilities: np.ndarray,
-                                    cohort_rows: pd.DataFrame, rule_settings: dict, config: dict) -> dict:
+DOCTORS_SOFTENED_KEYS = ("phwis", "wis", "ess", "group_ess_total", "sum_weights", "sum_squared_weights",
+                         "truncated_patients")
+
+
+def doctors_softened_reference_values(validation_data: dict, behaviour_probabilities: np.ndarray,
+                                      config: dict) -> dict:
     """
-    The doctor-copying policy (S7a Part 5.4, S7c Part 2.3): per drug and visit, the level with the highest
-    pi_beta (ties to the lower level index, as greedy_levels). At every epsilon of the grid: phwis, wis,
-    ess, truncated_patients, group_ess_2_visits, group_ess_3_visits and phwis_groups; plus
-    fully_concordant_patients, agreement_all_drugs and tcvr_all_visits.
+    The doctors' softened policy: the doctors' recorded levels evaluated as a policy with the same softened
+    estimator as the agent (S7e R-D14, named in S7e-A).
+
+    Nambiar et al. (2023), section 5.3: "To ensure a fair comparison between the SoC and the RL agents, we applied
+    softening to the SoC policy and calculated WIS estimates." Per drug the agent level is the doctor's level, so
+    rho = (1 - eps) / pi_beta(doctor's level) + eps. It is a reference line in the plots, a row in the reports and
+    the softened bar of Rule B (reported only), never a selection condition.
+
+    Returns
+    -------
+    dict
+        {epsilon key: {phwis, wis, ess, group_ess_total, sum_weights,
+        sum_squared_weights, truncated_patients}} for every epsilon of
+        evaluation.epsilon_grid.
     """
-    copied_levels = greedy_levels(behaviour_probabilities)
-    metrics = evaluate_levels(copied_levels, validation_data, behaviour_probabilities, cohort_rows, rule_settings,
-                              config)
+    recorded_levels = np.asarray(validation_data['action']).astype(int)
     values = {}
     for epsilon in config['evaluation']['epsilon_grid']:
-        estimates = off_policy_estimates(copied_levels, validation_data, behaviour_probabilities, epsilon, config,
-                                         with_main_extras=True)
-        values[epsilon_key(epsilon)] = {name: estimates[name] for name in
-                                        ("phwis", "wis", "ess", "truncated_patients", "group_ess_2_visits",
-                                         "group_ess_3_visits", "phwis_groups")}
-    values['fully_concordant_patients'] = metrics['fully_concordant_patients']
-    values['agreement_all_drugs'] = metrics['agreement_all_drugs']
-    values['tcvr_all_visits'] = metrics['tcvr_all_visits']
+        estimates = off_policy_estimates(recorded_levels, validation_data, behaviour_probabilities, epsilon, config)
+        values[epsilon_key(epsilon)] = {key: estimates[key] for key in DOCTORS_SOFTENED_KEYS}
     return values
 
 
@@ -559,19 +568,17 @@ def reference_values_path(config: dict):
 def write_reference_values(config: dict, validation_data: dict, behaviour_probabilities_by_variant: dict,
                            cohort_rows: pd.DataFrame, rule_settings: dict, train_data: dict) -> dict:
     """
-    Compute the doctors' and the doctor-copying reference values and write runs/reference_values.json.
+    Compute the doctors' reference values and write runs/reference_values.json.
 
-    behaviour_probabilities_by_variant: {'main': [N, 8, 4], 'train_laplace': [N, 8, 4]} of val.
+    behaviour_probabilities_by_variant: {'main': [N, 8, 4]} of val (S7e-A: only the main pi_beta is used).
     """
     values = {
-        "spec": "S7c",
+        "spec": "S7e",
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         **doctors_reference_values(validation_data, behaviour_probabilities_by_variant['main'], cohort_rows,
                                    rule_settings, config, train_data),
-        "doctor_copying_policy": {
-            variant: doctor_copying_reference_values(validation_data, probabilities, cohort_rows, rule_settings,
-                                                     config)
-            for variant, probabilities in behaviour_probabilities_by_variant.items()},
+        "doctors_softened": doctors_softened_reference_values(
+            validation_data, behaviour_probabilities_by_variant['main'], config),
         "units": "tcvr and level shares in % of visits (tcvr_first_visits: % of first visits)",
         **transitions_hashes(config),
         "behaviour_policy_hashes": behaviour_policy_hashes(config),
@@ -583,7 +590,11 @@ def write_reference_values(config: dict, validation_data: dict, behaviour_probab
 
 
 def read_reference_values(config: dict) -> dict:
-    """runs/reference_values.json; raises if missing, or computed on other transitions or another behaviour policy."""
+    """
+    runs/reference_values.json; raises if missing, written before S7e-A (no doctors_softened values, values
+    without group_ess_total or another epsilon grid), or computed on other transitions or another behaviour
+    policy.
+    """
     path = reference_values_path(config)
     if not path.exists():
         raise FileNotFoundError(f"{path} is missing: it is written by python -m scripts.train.")
@@ -592,4 +603,10 @@ def read_reference_values(config: dict) -> dict:
         raise ValueError(f"{path} was computed on other transitions: re-run python -m scripts.train.")
     if values.get('behaviour_policy_hashes') != behaviour_policy_hashes(config):
         raise ValueError(f"{path} was computed with another behaviour policy: re-run python -m scripts.train.")
+    expected_keys = {epsilon_key(epsilon) for epsilon in config['evaluation']['epsilon_grid']}
+    doctors_softened = values.get('doctors_softened', {})
+    if set(doctors_softened) != expected_keys or any(set(DOCTORS_SOFTENED_KEYS) - set(epsilon_values)
+                                                     for epsilon_values in doctors_softened.values()):
+        raise ValueError(f"{path} has no doctors' softened policy values for the current epsilon grid (written "
+                         "before S7e-A): re-run python -m scripts.train.")
     return values

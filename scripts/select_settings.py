@@ -1,43 +1,49 @@
 """
-Selection entry point (Spec S7 Part 9.3, revised by S7c Part 4; V9, V10, T11): rebuilds
-runs_index.csv, scores every E1 setting by the IQM over seeds of the main-epsilon PHWIS
-(seed bootstrap 95% CI), keeps the settings whose IQM TCVR <= the doctors', chooses the
-best per discount, and adds a patient bootstrap 95% CI for each chosen setting. Writes
-runs/selection/selected_settings.csv and runs/selection/selection_report.md.
+Selection entry point (Spec S7e Part 6): rebuilds runs_index.csv and scores every E1 setting by the mean and
+sample SD over seeds of its run scores, in two phases.
 
-    python -m scripts.select_settings --experiment E1
+    python -m scripts.select_settings --phase frontier   # table, frontier plots, frontier_report.md; chooses nothing
+    python -m scripts.select_settings --phase select     # needs selection.ess_cutoff and a finished E1
+
+Written to runs/selection/: setting_table.csv, frontier_report.md and the
+figures of scripts/plot_frontier.py (plots/); the selection phase adds
+selected_settings.csv (main rule, used for E2-E6),
+selected_settings_outcome_only.csv and rule_b_settings.csv (reported
+only), cutoff_sweep.csv and selection_report.md.
+
+--phase select exits with a non-zero status if selection.ess_cutoff is
+null or an E1 run is missing or unfinished.
 """
 
 import argparse
 
+from scripts.plot_frontier import make_frontier_plots
 from src.training import load_train_config, rebuild_runs_index
-from src.training.evaluation import patient_returns, read_reference_values, stay_lengths
-from src.training.run_plan import add_patient_bootstrap, select_settings, selected_settings_path, selection_report
-from src.transitions import load_transitions
+from src.training.evaluation import read_reference_values
+from src.training.run_plan import PHASES, selection_directory, write_phase_outputs
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Choose the best E1 setting per discount.")
-    parser.add_argument("--experiment", default="E1", choices=["E1"])
-    parser.parse_args()
+    parser = argparse.ArgumentParser(description="Frontier phase or selection phase of the E1 tuning runs.")
+    parser.add_argument("--phase", required=True, choices=PHASES)
+    arguments = parser.parse_args()
 
     config = load_train_config()
     index = rebuild_runs_index(config['runs_dir'])
     if index.empty:
         raise SystemExit("No run_summary.json found under runs/: nothing to select.")
     reference_values = read_reference_values(config)
-
-    selection = select_settings(index, reference_values['tcvr_all_visits'], config)
-    if not selection['selected'].empty:
-        validation_data = load_transitions("val", config['loaded']['transitions'])
-        returns = patient_returns(validation_data[f"tier2_{config['reward']['tier2_variant']}"],
-                                  validation_data['patient_nbr'], validation_data['visit_index'],
-                                  config['evaluation']['evaluation_discount'])
-        selection['selected'] = add_patient_bootstrap(selection['selected'], returns,
-                                                      stay_lengths(validation_data['patient_nbr']), config)
-    output_path = selected_settings_path(config)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    selection['selected'].to_csv(output_path, index=False)
-    report = selection_report(selection, reference_values, config, list(config['grids']['discount']))
-    (output_path.parent / "selection_report.md").write_text(report)
-    print(report)
-    print(f"Written {output_path} and {output_path.parent / 'selection_report.md'}")
+    try:
+        result = write_phase_outputs(arguments.phase, index, reference_values, config)
+    except ValueError as error:
+        raise SystemExit(f"select_settings --phase {arguments.phase}: {error}") from error
+    plot_paths = make_frontier_plots(result, index, reference_values, config)
+    output_dir = selection_directory(config)
+    report_name = "frontier_report.md" if arguments.phase == "frontier" else "selection_report.md"
+    print((output_dir / report_name).read_text())
+    print(f"Written to {output_dir}: setting_table.csv, frontier_report.md"
+          + (", selected_settings.csv (main rule, used for E2-E6), selected_settings_outcome_only.csv, "
+             "rule_b_settings.csv, cutoff_sweep.csv, selection_report.md" if arguments.phase == "select" else "")
+          + f", and {len(plot_paths)} figures in plots/.")
+    if arguments.phase == "frontier":
+        print("Set selection.ess_cutoff in configs/train.yaml after reading runs/selection/frontier_report.md, "
+              "then start the script again.")
