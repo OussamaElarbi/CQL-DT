@@ -20,6 +20,7 @@ import torch
 
 from src.rewards.tier1 import rule_state_conditions
 from src.training import load_train_config
+from src.training import trainer as trainer_module
 from src.training.behaviour_policy import (
     META_NAME,
     choose_neighbour_setting,
@@ -54,9 +55,11 @@ from src.training.evaluation import (
 )
 from src.training.losses import cql_penalty_per_drug, q_of_doctor_action, td_loss, td_target, training_reward
 from src.training.networks import FactoredQNetwork
-from src.training.run_logging import read_runs_index
+from src.training.run_logging import FINAL_STATUSES, convert_train_log, read_runs_index
 from src.training.run_plan import (
     EXPERIMENTS,
+    budget_check_lines,
+    budget_check_table,
     choose_main,
     choose_rule_b,
     cutoff_sweep,
@@ -82,11 +85,15 @@ from src.training.sampler import (
     readmission_labels,
 )
 from src.training.trainer import (
+    RETIRED_PROGRESS_KEYS,
+    MetricWindow,
     Progress,
+    build_agent,
     is_improvement,
+    load_latest_checkpoint,
     load_run_inputs,
     normalise_run_settings,
-    q_value_bound,
+    save_latest_checkpoint,
     train_run,
     training_tensors,
 )
@@ -146,14 +153,6 @@ def test_training_reward():
     assert training_reward(-5.0, -1.0, 0.5, 5.0) == pytest.approx(-1.0)
     assert training_reward(2.0, 0.5, 0.25, 5.0) == pytest.approx(0.25 * 0.4 + 0.75 * 0.5)
     assert training_reward(2.0, 0.5, 0.25, 5.0) == pytest.approx(0.475)
-
-
-def test_q_value_bound_from_longest_stay():
-    assert q_value_bound(0.99, 23) == pytest.approx(20.6386, abs=1e-4)
-    assert q_value_bound(0.0, 23) == pytest.approx(1.0)
-    assert q_value_bound(0.8, 23) == pytest.approx(4.9705, abs=1e-4)
-    assert q_value_bound(0.95, 23) == pytest.approx(13.85, abs=1e-2)
-    assert q_value_bound(1.0, 23) == pytest.approx(23.0)
 
 
 # ---------------------------------------------------------------- kNN behaviour policy
@@ -577,7 +576,7 @@ def test_tcvr_counterfactual_action(validation_cohort):
 
 def test_config_s7e():
     """S7e Part 10.1."""
-    assert CONFIG['training']['total_steps'] == 150000 and CONFIG['training']['patience_evaluations'] == 15
+    assert CONFIG['training']['total_steps'] == 150000 and "patience_evaluations" not in CONFIG['training']
     assert CONFIG['grids']['cql_alpha'] == [0.0, 0.1, 0.5, 0.8, 1.0, 2.0, 5.0, 10.0]
     assert CONFIG['grids']['tuning_seeds'] == [0, 1, 2, 3, 4] and CONFIG['grids']['final_seeds'] == [5, 6, 7, 8, 9]
     assert "cql_alpha_extension" not in CONFIG['grids']
@@ -821,8 +820,8 @@ def test_e4_covers_every_discount():
 
 def test_outcome_only_and_report():
     doctors_tcvr = DOCTORS['tcvr_all_visits']
-    two_usable = ("completed", "stopped_no_improvement", "diverged", "diverged", "diverged")
-    three_usable = ("completed", "completed", "stopped_no_improvement", "diverged", "diverged")
+    two_usable = ("completed", "completed", "stopped_non_finite", "stopped_non_finite", "stopped_non_finite")
+    three_usable = ("completed", "completed", "completed", "stopped_non_finite", "stopped_non_finite")
     rows = (_toy_tuning_rows("E1", 0.1, 0.5, -0.30, doctors_tcvr + 9.0, two_usable)        # best, 2 usable seeds
             + _toy_tuning_rows("E1", 0.5, 0.5, -0.50, doctors_tcvr + 2.0, three_usable)    # best with >= 3 seeds
             + _toy_tuning_rows("E1", 1.0, 0.5, -0.70, doctors_tcvr - 3.0)
@@ -832,7 +831,7 @@ def test_outcome_only_and_report():
     result = select_settings(index, DOCTORS, CONFIG, ess_cutoff=0)
     table = result['table'].set_index('cql_alpha')
     assert table['mean_phwis'].idxmax() == 0.1 and table.loc[0.1, 'seeds_used'] == 2
-    assert not table.loc[0.1, 'eligible'] and table.loc[0.1, 'diverged_seeds'] == 3
+    assert not table.loc[0.1, 'eligible'] and table.loc[0.1, 'non_finite_seeds'] == 3
     assert table.loc[1.0, 'sd_phwis'] == pytest.approx(np.std([-0.6, -0.7, -0.8, -0.7, -0.7], ddof=1))
 
     outcome_only, main = result['outcome_only'], result['selected']
@@ -941,14 +940,13 @@ def test_resume_reproduces_run(tmp_path):
     uninterrupted_config = _short_run_config(tmp_path / "uninterrupted")
     resumed_config = _short_run_config(tmp_path / "resumed")
     inputs = load_run_inputs(uninterrupted_config)
-    assert inputs.longest_train_stay == 23
 
     full_summary = train_run(run_settings, uninterrupted_config, inputs)
     paused_summary = train_run(run_settings, resumed_config, inputs, stop_after_step=150)
     assert paused_summary['status'] == "paused" and paused_summary['steps_done'] == 150
     resumed_summary = train_run(run_settings, resumed_config, inputs)
     assert full_summary['status'] == resumed_summary['status'] == "completed"
-    assert full_summary['q_value_bound'] == pytest.approx(q_value_bound(0.99, 23))
+    assert "q_value_bound" not in full_summary and "longest_train_stay" not in full_summary
 
     full_dir, resumed_dir = tmp_path / "uninterrupted" / "resume_test", tmp_path / "resumed" / "resume_test"
     full_checkpoint = torch.load(full_dir / "checkpoints" / "latest.pt", weights_only=False)
@@ -988,6 +986,155 @@ def test_weight_sums_logged_and_no_patient_log_weights(tmp_path):
         from_sums = validation_log[f"sum_weights_{key}"] ** 2 / validation_log[f"sum_squared_weights_{key}"]
         np.testing.assert_allclose(validation_log[f"ess_{key}"], from_sums, rtol=1e-9)
         assert validation_log[f"group_ess_total_{key}"].notna().all()                 # S7e-A Part 5.4
+
+
+# ---------------------------------------------------------------- S7f: no early stop
+
+class _NoSampler:
+    """Stands in for a sampler in the checkpoint round trip: no random state of its own."""
+
+    def get_state(self):
+        return {}
+
+    def set_state(self, state):
+        pass
+
+
+def test_old_checkpoint_with_retired_progress_keys_loads(tmp_path):
+    """S7f Part 4.1: a latest.pt written before S7f (patience and bound counters) loads into Progress."""
+    agent = build_agent(5, CONFIG, torch.device("cpu"))
+    path = tmp_path / "latest.pt"
+    save_latest_checkpoint(path, agent, Progress(step=7, best_main_phwis=-0.9, best_step=5), _NoSampler(),
+                           MetricWindow())
+    checkpoint = torch.load(path, weights_only=False)
+    checkpoint['progress'].update(evaluations_without_improvement=15, consecutive_logs_above_bound=2)
+    torch.save(checkpoint, path)
+    assert set(RETIRED_PROGRESS_KEYS) <= set(checkpoint['progress'])
+    progress = load_latest_checkpoint(path, build_agent(5, CONFIG, torch.device("cpu")), _NoSampler(),
+                                      MetricWindow(), torch.device("cpu"))
+    assert progress == Progress(step=7, best_main_phwis=-0.9, best_step=5)
+
+
+def test_final_statuses_s7f():
+    assert FINAL_STATUSES == ("completed", "stopped_non_finite")
+
+
+def _networks_equal(first_dir, second_dir):
+    first = torch.load(first_dir / "checkpoints" / "latest.pt", weights_only=False)
+    second = torch.load(second_dir / "checkpoints" / "latest.pt", weights_only=False)
+    for network in ("q_network", "target_network"):
+        for name, weights in first[network].items():
+            assert torch.equal(weights, second[network][name]), f"{network}.{name}"
+
+
+@needs_behaviour_policy
+@pytest.mark.parametrize("old_status", ["stopped_no_improvement", "diverged"])
+def test_early_stopped_run_continues_exactly(tmp_path, old_status):
+    """S7f Part 4.2-4.3: a run with a retired early-stop status continues from latest.pt as if never stopped."""
+    run_settings = {"run_name": "continue_test", "experiment": "test", "cql_alpha": 1.0, "tier1_weight": 0.5,
+                    "discount": 0.99, "seed": 0, "sampler": "rule_firing_half", "link_variant": "main"}
+    full_config, stopped_config = _short_run_config(tmp_path / "full"), _short_run_config(tmp_path / "stopped")
+    inputs = load_run_inputs(full_config)
+    full_summary = train_run(run_settings, full_config, inputs)
+    train_run(run_settings, stopped_config, inputs, stop_after_step=150)
+    stopped_dir = tmp_path / "stopped" / "continue_test"
+    summary = json.loads((stopped_dir / "run_summary.json").read_text())
+    summary['status'] = old_status
+    (stopped_dir / "run_summary.json").write_text(json.dumps(summary))
+
+    continued_summary = train_run(run_settings, stopped_config, inputs)
+    assert continued_summary['status'] == "completed" and continued_summary['steps_done'] == 300
+    _networks_equal(tmp_path / "full" / "continue_test", stopped_dir)
+    pd.testing.assert_frame_equal(pd.read_csv(tmp_path / "full" / "continue_test" / "validation_metrics.csv"),
+                                  pd.read_csv(stopped_dir / "validation_metrics.csv"), check_exact=True)
+    assert continued_summary['score_main_phwis'] == full_summary['score_main_phwis']
+
+
+@needs_behaviour_policy
+def test_nan_guard_stops_run(tmp_path, monkeypatch):
+    """S7f Part 4.4: a NaN TD loss at step 100 stops the run at the log row of step 100."""
+    real_training_step = trainer_module.training_step
+    calls = {"count": 0}
+
+    def training_step_with_nan(*arguments, **keyword_arguments):
+        metrics = real_training_step(*arguments, **keyword_arguments)
+        calls['count'] += 1
+        if calls['count'] == 100:
+            metrics['td_loss'] = torch.tensor(float("nan"))
+        return metrics
+
+    monkeypatch.setattr(trainer_module, "training_step", training_step_with_nan)
+    run_settings = {"run_name": "nan_test", "experiment": "test", "cql_alpha": 1.0, "tier1_weight": 0.5,
+                    "discount": 0.99, "seed": 0, "sampler": "uniform", "link_variant": "main"}
+    config = _short_run_config(tmp_path / "runs")
+    summary = train_run(run_settings, config, load_run_inputs(config))
+    assert summary['status'] == "stopped_non_finite" and summary['steps_done'] == 100
+    assert summary['status_reason'] == "non-finite loss or Q at step 100"
+    assert train_run(run_settings, config)['status'] == "stopped_non_finite"            # final: skipped
+
+
+def _write_train_log(path, steps, values):
+    pd.DataFrame({"step": steps, "td_loss": values, "gradient_norm": [2 * value for value in values]}).to_csv(
+        path, index=False)
+
+
+def test_convert_train_log(tmp_path):
+    """S7f Part 4.5 and Part 5: weighted means per 1,000-step bucket; idempotent."""
+    first = tmp_path / "first.csv"
+    _write_train_log(first, list(range(100, 1001, 100)), [float(value) for value in range(1, 11)])
+    assert convert_train_log(first, 1000)
+    converted = pd.read_csv(first)
+    assert list(converted['step']) == [1000]
+    assert converted['td_loss'].iloc[0] == pytest.approx(5.5)
+    assert converted['gradient_norm'].iloc[0] == pytest.approx(11.0)
+
+    resumed = tmp_path / "resumed.csv"             # 1,000-step rows from 15,000, then a resume at 16,100
+    _write_train_log(resumed, [15000, 16000, 16100, 17000], [3.0, 4.0, 1.0, 2.0])
+    assert convert_train_log(resumed, 1000)
+    converted = pd.read_csv(resumed)
+    assert list(converted['step']) == [15000, 16000, 17000]
+    assert list(converted['td_loss'][:2]) == [3.0, 4.0]
+    assert converted['td_loss'].iloc[2] == pytest.approx((100 * 1 + 900 * 2) / 1000)
+
+    text = resumed.read_text()
+    assert not convert_train_log(resumed, 1000) and resumed.read_text() == text
+
+    stopped = tmp_path / "stopped.csv"             # a NaN-guard stop: the last bucket keeps its own step
+    _write_train_log(stopped, [100, 200, 300], [1.0, 2.0, 3.0])
+    assert convert_train_log(stopped, 1000)
+    converted = pd.read_csv(stopped)
+    assert list(converted['step']) == [300] and converted['td_loss'].iloc[0] == pytest.approx(2.0)
+
+
+def test_budget_check_counts_best_in_last_evaluations():
+    """S7f Part 4.6 and Part 6: best evaluations at 30, 29 and 10 of 30 -> 2 runs best in the last 2."""
+    index = pd.DataFrame(_toy_tuning_rows("E1", 1.0, 0.5, -0.8, 14.0, ("completed",) * 3))
+    steps = np.arange(1, 31) * 5000
+    shapes = [np.linspace(-1.0, -0.5, 30), np.linspace(-1.0, -0.5, 30), -np.abs(np.arange(1, 31) - 10.0)]
+    shapes[1][29] = -0.9                           # best at evaluation 29
+    logs = {name: pd.DataFrame({"step": steps, f"phwis_{MAIN_KEY}": phwis})
+            for name, phwis in zip(index['run_name'], shapes)}
+    check = budget_check_table(index, CONFIG, logs).set_index('run_name')
+    assert list(check['best_evaluation']) == [30, 29, 10]
+    assert int(check['best_in_last'].sum()) == 2
+    assert list(check['improving']) == [True, True, False]
+    lines = "\n".join(budget_check_lines(check.reset_index(), CONFIG))
+    assert "## Training length (150,000 steps)" in lines
+    assert "Best in the last 2 evaluations: 2 of 3 (66.7%)" in lines and "the decision is the student's" in lines
+
+
+STOP_RULE_NAMES = ("q_value_bound", "patience_evaluations", "divergence_consecutive_logs", "longest_train_stay",
+                   "diverged")
+
+
+def test_no_stop_rule_leftovers():
+    """S7f Part 4.7: the removed stop rules appear only in the retired-key lists and S7f migration notes."""
+    pattern = re.compile("|".join(STOP_RULE_NAMES))
+    for folder, suffix in (("src", "*.py"), ("scripts", "*.py"), ("configs", "*.yaml")):
+        for path in project_path(folder).rglob(suffix):
+            for number, line in enumerate(path.read_text().splitlines(), start=1):
+                if pattern.search(line) and not any(allowed in line for allowed in ("RETIRED_", "S7f")):
+                    raise AssertionError(f"{path}:{number}: {line.strip()}")
 
 
 REMOVED_NAMES = ("interquartile_mean", "bootstrap_interval", "patient_bootstrap_", "doctor_copying",

@@ -2,9 +2,8 @@
 Training plots of one run (Spec S7 Part 9.5, S7a Part 7), from train_metrics.csv and
 validation_metrics.csv, saved to runs/<run_name>/plots/:
 
-- training.png: TD loss, CQL penalty, mean Q-values with the divergence
-  bound +-B (B = q_value_bound in run_config.yaml), per-drug Q-value
-  margin, gradient norm, training speed;
+- training.png: TD loss, CQL penalty, mean Q-values Q(s, a^clin) and
+  Q(s, a^greedy), per-drug Q-value margin, gradient norm, training speed;
 - validation.png: PHWIS (with plain WIS as a secondary line, the doctors'
   mean return and the doctors' softened policy line) and the plain and
   group ESS (with the doctors' softened policy's) at the main epsilon,
@@ -24,7 +23,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-import yaml  # noqa: E402
 
 from src.training import load_train_config  # noqa: E402
 from src.training.evaluation import read_reference_values  # noqa: E402
@@ -32,7 +30,7 @@ from src.training.run_logging import epsilon_key, run_directory  # noqa: E402
 from src.training.trainer import DRUGS  # noqa: E402
 
 
-def plot_training_metrics(train_log: pd.DataFrame, bound: float, title: str, path) -> None:
+def plot_training_metrics(train_log: pd.DataFrame, title: str, path) -> None:
     figure, axes = plt.subplots(2, 3, figsize=(16, 9))
     steps = train_log['step']
     axes[0, 0].plot(steps, train_log['td_loss'])
@@ -46,13 +44,7 @@ def plot_training_metrics(train_log: pd.DataFrame, bound: float, title: str, pat
 
     axes[0, 2].plot(steps, train_log['mean_q_clinician_action'], label="mean Q(s, a^clin), clinician's levels")
     axes[0, 2].plot(steps, train_log['mean_q_greedy_action'], label="mean Q(s, a^greedy), greedy levels")
-    for sign, label in ((1, f"divergence bound ±B, B = {bound:.4g}"), (-1, None)):
-        axes[0, 2].axhline(sign * bound, color="red", linestyle="--", linewidth=0.8, label=label)
-    largest_q = train_log[['mean_q_clinician_action', 'mean_q_greedy_action']].abs().to_numpy().max()
-    view_limit = max(bound, largest_q) * 1.1
-    axes[0, 2].set_ylim(-view_limit, view_limit)
-    axes[0, 2].set(title="Mean Q-values: Q(s, a^clin) and Q(s, a^greedy),\nwith divergence bound ±B",
-                   ylabel="Q-value")
+    axes[0, 2].set(title="Mean Q-values: Q(s, a^clin) and Q(s, a^greedy)", ylabel="Q-value")
     axes[0, 2].legend(fontsize=7)
 
     for drug in DRUGS:
@@ -157,13 +149,11 @@ if __name__ == "__main__":
 
     config = load_train_config()
     run_dir = run_directory(arguments.run_name, config)
-    with open(run_dir / "run_config.yaml") as file:
-        run_config = yaml.safe_load(file)
     plots_dir = run_dir / "plots"
     plots_dir.mkdir(exist_ok=True)
 
-    plot_training_metrics(pd.read_csv(run_dir / "train_metrics.csv"), run_config['q_value_bound'],
-                          arguments.run_name, plots_dir / "training.png")
+    plot_training_metrics(pd.read_csv(run_dir / "train_metrics.csv"), arguments.run_name,
+                          plots_dir / "training.png")
     validation_path = run_dir / "validation_metrics.csv"
     if validation_path.exists():
         validation_log = pd.read_csv(validation_path)

@@ -25,7 +25,7 @@ selection (selected_settings.csv); a discount with no chosen setting is
 left out (missing_discounts).
 
 Selection (S7e, R-D1 to R-D10; S7e-A), over the usable E1 runs of each setting
-(gamma, alpha, lambda) (status completed or stopped_no_improvement):
+(gamma, alpha, lambda) (status completed):
 
 - Setting table: mean and sample SD (n - 1) over seeds of the run scores
   (PHWIS, plain WIS, ESS, group ESS (reported only, S7e-A), TCVR,
@@ -44,6 +44,12 @@ Selection (S7e, R-D1 to R-D10; S7e-A), over the usable E1 runs of each setting
   two bars (S7e-A): the doctors' observed mean return and the PHWIS of
   the doctors' softened policy (reported only); the cutoff sweep over frontier settings (Tang et al.
   2022, App. D.3); the outcome-only choice (S7d, reported only).
+- Budget check (S7f Part 6, report only): per usable E1 run, whether its
+  best main-epsilon PHWIS is among the last
+  training.budget_check_last_evaluations evaluations, and whether the mean
+  PHWIS of the last evaluation.last_evaluations_for_score evaluations
+  (21-30 at 150,000 steps) is above that of the same number before
+  (11-20). No threshold is applied.
 """
 
 from __future__ import annotations
@@ -67,7 +73,7 @@ EXPERIMENTS = ("E1", "E2", "E3", "E4", "E5", "E6")
 TUNING_EXPERIMENTS = ("E1",)                         # built from the grids, tuning seeds; the selection ranks it
 LINK_VARIANTS_OF_E4 = ("S2", "S3")
 SETTING_COLUMNS = ["discount", "cql_alpha", "tier1_weight"]
-USABLE_STATUSES = ("completed", "stopped_no_improvement")
+USABLE_STATUSES = ("completed",)
 PHASES = ("frontier", "select")
 
 
@@ -232,12 +238,12 @@ def pareto_frontier(phwis, ess) -> np.ndarray:
 
 def setting_table(index: pd.DataFrame, doctors_tcvr: float, config: dict, epsilon: float | None = None) -> pd.DataFrame:
     """
-    One row per E1 setting (Part 6.1): seeds_used, diverged_seeds, seeds_unfinished, mean_ / sd_ of PHWIS,
+    One row per E1 setting (Part 6.1): seeds_used, non_finite_seeds, seeds_unfinished, mean_ / sd_ of PHWIS,
     plain WIS, ESS, group ESS (S7e-A, used by no rule) (at epsilon; None = main) and TCVR,
-    mean_agreement_all_drugs, eligible, on_frontier, diverged_runs, usable_runs.
+    mean_agreement_all_drugs, eligible, on_frontier, non_finite_runs, usable_runs.
 
-    Usable runs: status completed or stopped_no_improvement; diverged and
-    unfinished seeds are counted, not used. eligible = seeds_used >=
+    Usable runs: status completed; runs stopped by the NaN guard
+    (stopped_non_finite) and unfinished seeds are counted, not used. eligible = seeds_used >=
     selection.minimum_usable_seeds and mean_tcvr <= doctors_tcvr.
     on_frontier: Pareto frontier of (mean_phwis, mean_ess) among the
     eligible settings of the same discount.
@@ -248,15 +254,15 @@ def setting_table(index: pd.DataFrame, doctors_tcvr: float, config: dict, epsilo
     for setting, runs in tuning_runs(index).groupby(SETTING_COLUMNS, sort=True):
         usable = runs[runs['status'].isin(USABLE_STATUSES)]
         row = {**dict(zip(SETTING_COLUMNS, setting)), "seeds_used": int(len(usable)),
-               "diverged_seeds": int((runs['status'] == "diverged").sum()),
-               "seeds_unfinished": int((~runs['status'].isin(USABLE_STATUSES + ("diverged",))).sum())}
+               "non_finite_seeds": int((runs['status'] == "stopped_non_finite").sum()),
+               "seeds_unfinished": int((~runs['status'].isin(FINAL_STATUSES)).sum())}
         for name, column in (("phwis", columns['phwis']), ("wis", columns['wis']), ("ess", columns['ess']),
                              ("group_ess", columns['group_ess']), ("tcvr", "score_tcvr_all_visits"),
                              ("agreement_all_drugs", "score_agreement_all_drugs")):
             values = usable[column] if column in usable else []
             row[f"mean_{name}"], row[f"sd_{name}"] = mean_and_sd(values)
         row['eligible'] = bool(row['seeds_used'] >= minimum_seeds and row['mean_tcvr'] <= doctors_tcvr)
-        row['diverged_runs'] = ";".join(runs.loc[runs['status'] == "diverged", 'run_name'])
+        row['non_finite_runs'] = ";".join(runs.loc[runs['status'] == "stopped_non_finite", 'run_name'])
         row['usable_runs'] = ";".join(usable['run_name'])
         rows.append(row)
     table = pd.DataFrame(rows)
@@ -360,10 +366,109 @@ def runs_not_finished(index: pd.DataFrame, config: dict) -> dict:
                            if name in statuses and statuses[name] not in FINAL_STATUSES]}
 
 
+# ---------------------------------------------------------------- budget check (S7f Part 6, report only)
+
+def read_validation_logs(run_names, config: dict) -> dict[str, pd.DataFrame]:
+    """{run_name: validation_metrics.csv} of the runs that have one."""
+    logs = {}
+    for run_name in run_names:
+        path = project_path(config['runs_dir']) / run_name / "validation_metrics.csv"
+        if path.exists() and path.stat().st_size > 0:
+            logs[run_name] = pd.read_csv(path)
+    return logs
+
+
+def budget_check_table(index: pd.DataFrame, config: dict,
+                       validation_logs: dict[str, pd.DataFrame] | None = None) -> pd.DataFrame:
+    """
+    One row per usable E1 run (S7f Part 6) from its validation_metrics.csv (main-epsilon PHWIS).
+
+    Columns: run_name, discount, cql_alpha, evaluations, best_evaluation
+    (1-based position of the first highest PHWIS), best_in_last (best
+    among the last training.budget_check_last_evaluations evaluations),
+    mean_earlier and mean_later (mean PHWIS of evaluations n - 2w + 1 to
+    n - w and n - w + 1 to n, w = evaluation.last_evaluations_for_score,
+    n = evaluations: 11-20 and 21-30 at 30 evaluations), difference
+    (later - earlier) and improving (difference > 0). validation_logs
+    defaults to the run folders (read_validation_logs); a run with no log
+    is left out.
+    """
+    columns = ["run_name", "discount", "cql_alpha", "evaluations", "best_evaluation", "best_in_last",
+               "mean_earlier", "mean_later", "difference", "improving"]
+    usable = tuning_runs(index) if len(index) else index
+    usable = usable[usable['status'].isin(USABLE_STATUSES)] if len(usable) else usable
+    if usable.empty:
+        return pd.DataFrame(columns=columns)
+    if validation_logs is None:
+        validation_logs = read_validation_logs(usable['run_name'], config)
+    phwis_column = f"phwis_{epsilon_key(config['evaluation']['main_epsilon'])}"
+    last_count = int(config['training']['budget_check_last_evaluations'])
+    window = int(config['evaluation']['last_evaluations_for_score'])
+    rows = []
+    for _, run in usable.iterrows():
+        log = validation_logs.get(run['run_name'])
+        if log is None or log.empty or phwis_column not in log:
+            continue
+        phwis = log.sort_values('step')[phwis_column].to_numpy(dtype=np.float64)
+        evaluations = len(phwis)
+        best_evaluation = int(np.nanargmax(phwis)) + 1 if np.isfinite(phwis).any() else None
+        if evaluations >= 2 * window:
+            mean_earlier = float(np.nanmean(phwis[-2 * window:-window]))
+            mean_later = float(np.nanmean(phwis[-window:]))
+        else:
+            mean_earlier = mean_later = float("nan")
+        difference = mean_later - mean_earlier
+        rows.append({"run_name": run['run_name'], "discount": float(run['discount']),
+                     "cql_alpha": float(run['cql_alpha']), "evaluations": evaluations,
+                     "best_evaluation": best_evaluation,
+                     "best_in_last": bool(best_evaluation is not None
+                                          and best_evaluation > evaluations - last_count),
+                     "mean_earlier": mean_earlier, "mean_later": mean_later, "difference": difference,
+                     "improving": bool(difference > 0)})
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _count_text(count: int, total: int) -> str:
+    return f"{count} of {total} ({100 * count / total:.1f}%)" if total else "0 of 0"
+
+
+def budget_check_lines(check: pd.DataFrame, config: dict) -> list[str]:
+    """The frontier-report section 'Training length' (S7f Part 6): counts only, no threshold."""
+    training = config['training']
+    last_count = int(training['budget_check_last_evaluations'])
+    window = int(config['evaluation']['last_evaluations_for_score'])
+    evaluations = training['total_steps'] // training['evaluate_every_steps']
+    earlier = f"{evaluations - 2 * window + 1}–{evaluations - window}"
+    later = f"{evaluations - window + 1}–{evaluations}"
+    lines = [f"## Training length ({training['total_steps']:,} steps)", "",
+             f"From each usable run's validation_metrics.csv (main-ε PHWIS, {evaluations} evaluations). "
+             f"'Best in last {last_count}': the run's best evaluation is among its last {last_count}. "
+             f"'Improving': mean PHWIS over evaluations {later} is higher than over {earlier}; the median "
+             f"difference ({later} minus {earlier}) is over all usable runs of the row.", ""]
+    if check.empty:
+        return lines + ["No usable run with a validation log.", ""]
+    total = len(check)
+    lines += [f"- Best in the last {last_count} evaluations: {_count_text(int(check['best_in_last'].sum()), total)}.",
+              f"- Improving: {_count_text(int(check['improving'].sum()), total)}; median difference "
+              f"{check['difference'].median():+.4f}.", "",
+              f"| γ | α | usable runs | best in last {last_count} | improving | median difference |",
+              "|---|---|---|---|---|---|"]
+    for (discount, cql_alpha), runs in check.groupby(['discount', 'cql_alpha'], sort=True):
+        median = runs['difference'].median()
+        lines.append(f"| {format_number(discount)} | {format_number(cql_alpha)} | {len(runs)} | "
+                     f"{_count_text(int(runs['best_in_last'].sum()), len(runs))} | "
+                     f"{_count_text(int(runs['improving'].sum()), len(runs))} | "
+                     f"{'–' if pd.isna(median) else f'{median:+.4f}'} |")
+    lines += ["", "If many runs are still improving, every run can continue from its "
+              f"{training['total_steps']:,}-step latest.pt to a longer budget; the decision is the student's.", ""]
+    return lines
+
+
 def frontier_phase(index: pd.DataFrame, reference_values: dict, config: dict) -> dict:
     """
     The frontier phase: 'table' (main epsilon), 'epsilon_tables' ({epsilon key: table} for every epsilon of the
-    grid), 'outcome_only', 'too_few_seeds' and 'runs_not_finished'. Nothing is chosen.
+    grid), 'outcome_only', 'too_few_seeds', 'runs_not_finished' and 'budget_check' (budget_check_table).
+    Nothing is chosen.
     """
     doctors_tcvr = reference_values['tcvr_all_visits']
     table = setting_table(index, doctors_tcvr, config)
@@ -373,6 +478,7 @@ def frontier_phase(index: pd.DataFrame, reference_values: dict, config: dict) ->
             "outcome_only": choose_outcome_only(table, config) if len(table) else table,
             "too_few_seeds": settings_with_too_few_seeds(table, config) if len(table) else table,
             "runs_not_finished": runs_not_finished(index, config),
+            "budget_check": budget_check_table(index, config),
             "ess_cutoff": None}
 
 
@@ -538,7 +644,7 @@ def _not_finished_lines(result: dict) -> list[str]:
 
 def setting_table_lines(table: pd.DataFrame, discount: float) -> list[str]:
     """The setting table of one discount, sorted by mean PHWIS."""
-    lines = ["| α | λ₁ | PHWIS | plain WIS | ESS | group ESS | TCVR % | seeds used | diverged | eligible | "
+    lines = ["| α | λ₁ | PHWIS | plain WIS | ESS | group ESS | TCVR % | seeds used | stopped (non-finite) | eligible | "
              "on frontier |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
     rows = table[table['discount'] == discount].sort_values('mean_phwis', ascending=False, na_position="last")
@@ -546,7 +652,7 @@ def setting_table_lines(table: pd.DataFrame, discount: float) -> list[str]:
         lines.append(f"| {format_number(row['cql_alpha'])} | {format_number(row['tier1_weight'])} | "
                      f"{_row_text(row, 'phwis', 4)} | {_row_text(row, 'wis', 4)} | {_row_text(row, 'ess', 1)} | "
                      f"{_row_text(row, 'group_ess', 1)} | {_row_text(row, 'tcvr', 2)} | {row['seeds_used']} | "
-                     f"{row['diverged_seeds']} | "
+                     f"{row['non_finite_seeds']} | "
                      f"{'yes' if row['eligible'] else 'no'} | {'yes' if row['on_frontier'] else 'no'} |")
     return lines + [""]
 
@@ -575,6 +681,8 @@ def frontier_report(result: dict, reference_values: dict, config: dict, discount
     for discount in discounts:
         lines += [f"## γ = {format_number(discount)}", ""]
         lines += setting_table_lines(table, discount) + frontier_lines(table, discount)
+    if 'budget_check' in result:
+        lines += budget_check_lines(result['budget_check'], config)
     lines += ["## Next step", "",
               "Figures: runs/selection/plots/frontier_settings_eps*.png (one point per setting), "
               "frontier_all_evaluations_eps*.png (every validation evaluation).", ""]
@@ -639,7 +747,7 @@ def comparison_lines(result: dict, discounts: list[float], config: dict) -> list
     else:
         lines += [f"Settings with fewer than {minimum_usable_seeds(config)} usable seeds (never eligible):", ""]
         lines += [f"- γ {format_number(row['discount'])}, {_setting_label(row)}: {row['seeds_used']} usable, "
-                  f"{row['diverged_seeds']} diverged, {row['seeds_unfinished']} unfinished"
+                  f"{row['non_finite_seeds']} stopped (non-finite), {row['seeds_unfinished']} unfinished"
                   for _, row in too_few.iterrows()]
     return lines + [""]
 
@@ -647,7 +755,8 @@ def comparison_lines(result: dict, discounts: list[float], config: dict) -> list
 def alpha_effect_table(table: pd.DataFrame, discount: float) -> pd.DataFrame:
     """
     One row per alpha at this discount: the lambda_1 with the highest mean PHWIS, its mean and SD of PHWIS,
-    TCVR and all-drug agreement and seeds used, and the diverged seeds over every lambda_1 of that alpha.
+    TCVR and all-drug agreement and seeds used, and the seeds stopped (non-finite) over every lambda_1 of that
+    alpha.
     """
     rows = []
     for cql_alpha, settings in table[table['discount'] == discount].groupby('cql_alpha', sort=True):
@@ -658,8 +767,8 @@ def alpha_effect_table(table: pd.DataFrame, discount: float) -> pd.DataFrame:
             for statistic in ("mean", "sd"):
                 row[f"{statistic}_{name}"] = None if best is None else best[f"{statistic}_{name}"]
         row.update({"seeds_used": 0 if best is None else int(best['seeds_used']),
-                    "diverged_seeds": int(settings['diverged_seeds'].sum()),
-                    "seeds_total": int((settings['seeds_used'] + settings['diverged_seeds']
+                    "non_finite_seeds": int(settings['non_finite_seeds'].sum()),
+                    "seeds_total": int((settings['seeds_used'] + settings['non_finite_seeds']
                                         + settings['seeds_unfinished']).sum())})
         rows.append(row)
     return pd.DataFrame(rows)
@@ -669,24 +778,26 @@ def alpha_effect_lines(table: pd.DataFrame, discounts: list[float]) -> list[str]
     """The section 'Effect of α': one small table per discount (S7d Part 4.4), as mean ± SD."""
     lines = ["## Effect of α", "",
              "Per γ and α: the λ₁ with the highest mean PHWIS for that α, and its PHWIS, TCVR, all-8-drug agreement "
-             "with the doctors (mean ± SD) and usable seeds. Diverged seeds are counted over every λ₁ of that α.", ""]
+             "with the doctors (mean ± SD) and usable seeds. Seeds stopped (non-finite) are counted over every λ₁ of "
+             "that α.", ""]
     for discount in discounts:
         lines += [f"### γ = {format_number(discount)}", "",
                   "| α | best λ₁ | PHWIS | TCVR % | all-8 agreement % | seeds used (best λ₁) | "
-                  "diverged seeds (all λ₁) |",
+                  "stopped (non-finite) seeds (all λ₁) |",
                   "|---|---|---|---|---|---|---|"]
         for _, row in alpha_effect_table(table, discount).iterrows():
             best_weight = "–" if _is_missing(row['tier1_weight']) else format_number(row['tier1_weight'])
             lines.append(f"| {format_number(row['cql_alpha'])} | {best_weight} | {_row_text(row, 'phwis', 4)} | "
                          f"{_row_text(row, 'tcvr', 2)} | {_row_text(row, 'agreement_all_drugs', 2)} | "
-                         f"{int(row['seeds_used'])} | {int(row['diverged_seeds'])} of {int(row['seeds_total'])} |")
+                         f"{int(row['seeds_used'])} | {int(row['non_finite_seeds'])} of {int(row['seeds_total'])} |")
         lines.append("")
     return lines
 
 
 def selection_report(result: dict, reference_values: dict, config: dict, discounts: list[float]) -> str:
     """selection_report.md (Part 6.4): per discount the main choice, Rule B (two bars), the setting table and the cutoff
-    sweep; then the outcome-only comparison, the effect of alpha, the epsilon sensitivity and the diverged runs."""
+    sweep; then the outcome-only comparison, the effect of alpha, the epsilon sensitivity and the runs stopped by
+    the NaN guard."""
     table, selected = result['table'], result['selected']
     main_epsilon = config['evaluation']['main_epsilon']
     lines = [f"# E1 selection report (Spec S7e, ε = {main_epsilon:g}, ESS cutoff {result['ess_cutoff']:g})", ""]
@@ -722,7 +833,7 @@ def selection_report(result: dict, reference_values: dict, config: dict, discoun
             cells.append(label if label == main_label else f"⚠ {label}")
         lines.append(f"| {key.removeprefix('eps')} | " + " | ".join(cells) + " |")
 
-    all_diverged = [name for names in table['diverged_runs'] for name in names.split(";") if name]
-    lines += ["", "## Diverged runs", ""]
-    lines += [f"- {name}" for name in all_diverged] or ["None."]
+    all_non_finite = [name for names in table['non_finite_runs'] for name in names.split(";") if name]
+    lines += ["", "## Runs stopped by the NaN guard", ""]
+    lines += [f"- {name}" for name in all_non_finite] or ["None."]
     return "\n".join(lines) + "\n"

@@ -1,5 +1,5 @@
 """
-Factored CQL training loop with checkpoints, resume and logs (Spec S7 Part 7, S7a Part 6; T1-T9, T12).
+Factored CQL training loop with checkpoints, resume and logs (Spec S7 Part 7, S7a Part 6, S7f; T1-T8, T12).
 
 train_run(run_settings, config) trains one run of a run list into
 runs/<run_name>/ (run_logging documents the files):
@@ -9,16 +9,21 @@ runs/<run_name>/ (run_logging documents the files):
    rows, the Q-network, its target copy, Adam and the sampler.
 2. Resume: if checkpoints/latest.pt exists and run_summary.json is not
    final, everything is restored (networks, optimiser, step, every RNG
-   state, best-so-far, patience and divergence counters, the partial log
-   window) and the logs are cut back to the checkpoint step.
+   state, best-so-far, the partial log window) and the logs are cut back
+   to the checkpoint step. Status stopped_no_improvement or diverged (S7f: rules removed)
+   is not final, so such a run continues the same way; an evaluation
+   missed at its stop step is made first.
 3. Each step: sample, Bellman target from the target network (no grad),
    TD loss + cql_alpha * CQL penalty, Adam step, soft target update.
 4. Every log_every_steps: one train_metrics.csv row (means over the window)
-   and the divergence check (T9): |mean Q(s, a^clin)| above
-   q_value_bound(discount, longest train stay) on consecutive log rows.
+   and the NaN guard: a non-finite TD loss, CQL penalty or mean
+   Q(s, a^clin) stops the run (stopped_non_finite), as VecCheckNan does
+   in Stable-Baselines3 (Raffin et al. 2021).
 5. Every evaluate_every_steps: evaluate_checkpoint on val, one
    validation_metrics.csv row, best.pt on a main-epsilon PHWIS
-   improvement, patience (T9: patience_evaluations without improvement).
+   improvement. No early stop: every run trains for the fixed budget
+   total_steps and the model is selected over the saved checkpoints
+   (Tang et al. 2022).
 6. End: run_summary.json and runs_index.csv.
 
 The training reward (T2) is computed once for every train row and indexed
@@ -91,12 +96,6 @@ class RunInputs:
     cohort_rows: pd.DataFrame
     rule_settings: dict
     state_columns: list[str]
-    longest_train_stay: int                              # most visits of one train patient (T9)
-
-
-def longest_stay(patient_ids: np.ndarray) -> int:
-    """The largest number of visits of one patient."""
-    return int(np.unique(np.asarray(patient_ids), return_counts=True)[1].max())
 
 
 def load_run_inputs(config: dict) -> RunInputs:
@@ -107,8 +106,7 @@ def load_run_inputs(config: dict) -> RunInputs:
     behaviour_probabilities_train_laplace = load_behaviour_probabilities("val", config, "train_laplace")
     cohort_rows, rule_settings = load_validation_cohort(config, validation_data)
     return RunInputs(train_data, validation_data, behaviour_probabilities, behaviour_probabilities_train_laplace,
-                     cohort_rows, rule_settings, transitions_meta(config)['state_columns'],
-                     longest_stay(train_data['patient_nbr']))
+                     cohort_rows, rule_settings, transitions_meta(config)['state_columns'])
 
 
 def normalise_run_settings(run_settings: dict) -> dict:
@@ -141,22 +139,6 @@ def resolve_device(device_name: str) -> torch.device:
     if device_name not in ("cpu", "mps"):
         raise ValueError(f"Unknown device {device_name!r}: expected 'cpu' or 'mps'.")
     return torch.device(device_name)
-
-
-def q_value_bound(discount: float, longest_stay: int) -> float:
-    """
-    T9 (S7a): |mean Q(s, a)| above (1 - discount ** longest_stay) / (1 - discount) means divergence.
-
-    Rewards lie in [-1, 0.5], so |Q| cannot exceed the geometric sum of
-    the discount over the longest stay. Sutton & Barto (2018, section 3.3):
-    "If gamma < 1, the infinite sum in (3.8) has a finite value as long as
-    the reward sequence {R_k} is bounded"; here the sum is cut at the
-    longest patient stay of the train split. longest_stay for discount = 1,
-    1 for discount = 0.
-    """
-    if discount >= 1.0:
-        return float(longest_stay)
-    return (1.0 - discount ** longest_stay) / (1.0 - discount)
 
 
 def set_seeds(seed: int, device: torch.device) -> None:
@@ -310,14 +292,15 @@ class MetricWindow:
 
 # ---------------------------------------------------------------- progress, checkpoints
 
+RETIRED_PROGRESS_KEYS = ("evaluations_without_improvement", "consecutive_logs_above_bound")   # S7f: old checkpoints
+
+
 @dataclass
 class Progress:
     """Counters restored on resume."""
     step: int = 0
     best_main_phwis: float | None = None
     best_step: int | None = None
-    evaluations_without_improvement: int = 0
-    consecutive_logs_above_bound: int = 0
     run_seconds: float = 0.0
     last_evaluation_seconds: float | None = None
 
@@ -361,18 +344,17 @@ def load_latest_checkpoint(path, agent: Agent, sampler, window: MetricWindow, de
     agent.optimiser.load_state_dict(checkpoint['optimiser'])
     _restore_random_states(checkpoint['random_states'], sampler)
     window.load(checkpoint['metric_window'], device)
-    return Progress(**checkpoint['progress'])
+    saved = {key: value for key, value in checkpoint['progress'].items() if key not in RETIRED_PROGRESS_KEYS}
+    return Progress(**saved)
 
 
 # ---------------------------------------------------------------- summary
 
 def summarise_run(run_settings: dict, progress: Progress, status: str, validation_log: pd.DataFrame,
-                  config: dict, device: torch.device, longest_train_stay: int,
-                  reason: str | None = None) -> dict:
+                  config: dict, device: torch.device, reason: str | None = None) -> dict:
     """
     run_summary.json (Part 7.7, S7c Part 3.3): status, steps, best step, last-N means of PHWIS (the
     score), plain WIS, ESS and the group ESS total (S7e-A) (secondary), the 2- and 3-visit group ESS and TCVR,
-    the divergence bound,
     and the truncated patients (last-N mean), truncated_by_stay_length, phwis_groups and the share of
     patients in groups with ESS < 2 (last evaluation) at the main epsilon.
     """
@@ -393,8 +375,6 @@ def summarise_run(run_settings: dict, progress: Progress, status: str, validatio
         "run_settings": run_settings,
         "status": status,
         "status_reason": reason,
-        "longest_train_stay": int(longest_train_stay),
-        "q_value_bound": q_value_bound(run_settings['discount'], longest_train_stay),
         "steps_done": progress.step,
         "evaluations_done": int(len(validation_log)),
         "best_step": progress.best_step,
@@ -477,7 +457,6 @@ def train_run(run_settings: dict, config: dict, inputs: RunInputs | None = None,
     sampler_summary = sampler.summary()
     tensors = training_tensors(inputs.train_data, run_settings, config, device)
     window = MetricWindow()
-    bound = q_value_bound(run_settings['discount'], inputs.longest_train_stay)
 
     checkpoint_dir = run_dir / "checkpoints"
     latest_path = checkpoint_dir / "latest.pt"
@@ -493,22 +472,19 @@ def train_run(run_settings: dict, config: dict, inputs: RunInputs | None = None,
         if run_dir.exists():                         # stopped before the first checkpoint: start clean
             shutil.rmtree(run_dir)
         checkpoint_dir.mkdir(parents=True)
-        write_run_config(run_dir, run_settings, config, policy_hashes, device.type, sampler_summary,
-                         inputs.longest_train_stay, bound)
+        write_run_config(run_dir, run_settings, config, policy_hashes, device.type, sampler_summary)
         progress = Progress()
     print(f"sampler {run_settings['sampler']}:\n{format_sampler_summary(sampler_summary, training['batch_size'])}")
     print(f"training reward: {run_settings['tier1_weight']:g} x tier1 / {config['reward']['tier1_scale']:g} + "
           f"{1.0 - run_settings['tier1_weight']:g} x tier2_{run_settings['tier2_variant']}; "
           f"evaluation returns: tier2_{config['reward']['tier2_variant']}")
-    print(f"divergence bound: |mean Q(s, a^clin)| > {bound:.4g} "
-          f"(gamma {run_settings['discount']:g}, longest train stay {inputs.longest_train_stay} visits)")
 
     status, reason = _training_loop(agent, tensors, sampler, window, progress, run_settings, config, inputs,
                                     device, run_dir, stop_after_step)
 
     save_latest_checkpoint(latest_path, agent, progress, sampler, window)
     summary = summarise_run(run_settings, progress, status, _read_validation_log(validation_log_path), config,
-                            device, inputs.longest_train_stay, reason)
+                            device, reason)
     write_run_summary(run_dir, summary)
     rebuild_runs_index(config['runs_dir'])
     print(f"{run_settings['run_name']}: {status} at step {progress.step}"
@@ -520,10 +496,8 @@ def train_run(run_settings: dict, config: dict, inputs: RunInputs | None = None,
 def _training_loop(agent, tensors, sampler, window, progress, run_settings, config, inputs, device, run_dir,
                    stop_after_step) -> tuple[str, str | None]:
     """Steps from progress.step to total_steps; returns (status, reason). Updates progress in place."""
-    training, evaluation = config['training'], config['evaluation']
+    training = config['training']
     total_steps = training['total_steps']
-    main_key = epsilon_key(evaluation['main_epsilon'])
-    bound = q_value_bound(run_settings['discount'], inputs.longest_train_stay)
     checkpoint_dir = run_dir / "checkpoints"
     train_log = CsvLog(run_dir / "train_metrics.csv", TRAIN_METRIC_COLUMNS)
     validation_log = None
@@ -533,6 +507,9 @@ def _training_loop(agent, tensors, sampler, window, progress, run_settings, conf
     session_start_time, session_start_seconds = time.perf_counter(), progress.run_seconds
     latest_row = None
     try:
+        if _evaluation_missed(progress.step, run_dir / "validation_metrics.csv", training):
+            validation_log = _evaluate(agent, inputs, config, progress, run_dir, validation_log)
+            window_start_time = time.perf_counter()
         while progress.step < total_steps:
             batch_indices = torch.as_tensor(sampler.sample(), device=device)
             window.add(training_step(agent, tensors, batch_indices, run_settings, config))
@@ -549,44 +526,14 @@ def _training_loop(agent, tensors, sampler, window, progress, run_settings, conf
                 losses = (latest_row['td_loss'], latest_row['cql_penalty_total'],
                           latest_row['mean_q_clinician_action'])
                 if not np.all(np.isfinite(losses)):
-                    return "diverged", f"non-finite loss or Q at step {step}"
-                if abs(latest_row['mean_q_clinician_action']) > bound:
-                    progress.consecutive_logs_above_bound += 1
-                else:
-                    progress.consecutive_logs_above_bound = 0
-                if progress.consecutive_logs_above_bound >= training['divergence_consecutive_logs']:
-                    return "diverged", (f"|mean Q(s, a^clin)| > {bound:.4g} on "
-                                        f"{progress.consecutive_logs_above_bound} consecutive logs")
+                    return "stopped_non_finite", f"non-finite loss or Q at step {step}"
 
             if step % training['console_every_steps'] == 0 and latest_row is not None:
                 _print_progress(run_settings, progress, latest_row, config)
 
             if step % training['evaluate_every_steps'] == 0:
-                evaluation_start = time.perf_counter()
-                metrics = evaluate_checkpoint(agent.q_network, inputs.validation_data, inputs.behaviour_probabilities,
-                                              inputs.cohort_rows, inputs.rule_settings, config)
-                progress.last_evaluation_seconds = time.perf_counter() - evaluation_start
-                row = {"step": step, **metrics}
-                if validation_log is None:
-                    validation_log = CsvLog(run_dir / "validation_metrics.csv", list(row))
-                validation_log.write(row)
-                main_phwis, main_wis, main_ess = (metrics[f"phwis_{main_key}"], metrics[f"wis_{main_key}"],
-                                                  metrics[f"ess_{main_key}"])
-                if is_improvement(main_phwis, progress):
-                    progress.best_main_phwis, progress.best_step = main_phwis, step
-                    progress.evaluations_without_improvement = 0
-                    torch.save({"q_network": agent.q_network.state_dict(), "step": step, "metrics": metrics},
-                               checkpoint_dir / "best.pt")
-                else:
-                    progress.evaluations_without_improvement += 1
-                print(f"  eval step {step}: PHWIS {main_phwis:.4f} | WIS {main_wis:.4f} | ESS {main_ess:.1f} | "
-                      f"group ESS {metrics[f'group_ess_total_{main_key}']:.1f} | "
-                      f"TCVR {metrics['tcvr_all_visits']:.2f}% | agreement {metrics['agreement_all_drugs']:.1f}% "
-                      f"| {progress.last_evaluation_seconds:.1f}s")
+                validation_log = _evaluate(agent, inputs, config, progress, run_dir, validation_log)
                 window_start_time = time.perf_counter()
-                if progress.evaluations_without_improvement >= training['patience_evaluations']:
-                    return "stopped_no_improvement", (f"no main-PHWIS improvement in "
-                                                      f"{progress.evaluations_without_improvement} evaluations")
 
             if step % training['checkpoint_every_steps'] == 0:
                 save_latest_checkpoint(checkpoint_dir / "latest.pt", agent, progress, sampler, window)
@@ -605,6 +552,46 @@ def _training_loop(agent, tensors, sampler, window, progress, run_settings, conf
         train_log.close()
         if validation_log is not None:
             validation_log.close()
+
+
+def _evaluation_missed(step: int, validation_log_path, training: dict) -> bool:
+    """
+    True if step is an evaluation step with no validation row: a run stopped by the S7f-removed Q bound at
+    an evaluation step returned before evaluating. Evaluation draws no random numbers, so making it on
+    resume keeps the run equal to an uninterrupted one.
+    """
+    if step == 0 or step % training['evaluate_every_steps'] != 0:
+        return False
+    validation_log = _read_validation_log(validation_log_path)
+    return validation_log.empty or int(validation_log['step'].max()) < step
+
+
+def _evaluate(agent: Agent, inputs: RunInputs, config: dict, progress: Progress, run_dir, validation_log):
+    """
+    Evaluate on val at progress.step: one validation_metrics.csv row, best.pt on a main-PHWIS improvement.
+    Returns the (opened if None) validation CsvLog.
+    """
+    main_key = epsilon_key(config['evaluation']['main_epsilon'])
+    step = progress.step
+    evaluation_start = time.perf_counter()
+    metrics = evaluate_checkpoint(agent.q_network, inputs.validation_data, inputs.behaviour_probabilities,
+                                  inputs.cohort_rows, inputs.rule_settings, config)
+    progress.last_evaluation_seconds = time.perf_counter() - evaluation_start
+    row = {"step": step, **metrics}
+    if validation_log is None:
+        validation_log = CsvLog(run_dir / "validation_metrics.csv", list(row))
+    validation_log.write(row)
+    main_phwis, main_wis, main_ess = (metrics[f"phwis_{main_key}"], metrics[f"wis_{main_key}"],
+                                      metrics[f"ess_{main_key}"])
+    if is_improvement(main_phwis, progress):
+        progress.best_main_phwis, progress.best_step = main_phwis, step
+        torch.save({"q_network": agent.q_network.state_dict(), "step": step, "metrics": metrics},
+                   run_dir / "checkpoints" / "best.pt")
+    print(f"  eval step {step}: PHWIS {main_phwis:.4f} | WIS {main_wis:.4f} | ESS {main_ess:.1f} | "
+          f"group ESS {metrics[f'group_ess_total_{main_key}']:.1f} | "
+          f"TCVR {metrics['tcvr_all_visits']:.2f}% | agreement {metrics['agreement_all_drugs']:.1f}% "
+          f"| {progress.last_evaluation_seconds:.1f}s")
+    return validation_log
 
 
 def _print_progress(run_settings: dict, progress: Progress, row: dict, config: dict) -> None:

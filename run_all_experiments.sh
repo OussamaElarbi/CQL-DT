@@ -8,7 +8,8 @@
 # is null. Set it in configs/train.yaml, then start the script again.
 # The selection is made once (runs/selection/.selection_made). To redo it with another ess_cutoff, delete that
 # file and the E2-E6 run folders built from the old choice, then start this script again.
-# A diverged run is a normal result; the script stops only at a real error.
+# A run stops early only if its loss or Q becomes NaN or infinite (stopped_non_finite).
+# The script stops only at a real error.
 
 set -euo pipefail
 export PYTHONUNBUFFERED=1
@@ -31,6 +32,7 @@ run_experiment() {
 
 # 1. E1 (all 8 alpha values, seeds 0-4)
 run_experiment E1
+python3 -m scripts.convert_train_logs --experiment E1     # S7f Part 5: 1,000-step train_metrics.csv rows
 
 # 2. Frontier phase, then pause until the cutoff is set
 if [ ! -f "$SELECTION_MARKER" ]; then

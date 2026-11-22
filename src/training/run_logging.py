@@ -27,11 +27,12 @@ from src.transitions import load_config as load_transitions_config
 from src.transitions import project_path
 from src.transitions.builder import META_NAME, PROJECT_ROOT, sha256_file
 
-FINAL_STATUSES = ("completed", "diverged", "stopped_no_improvement")
+FINAL_STATUSES = ("completed", "stopped_non_finite")    # S7f: an older early-stopped run resumes from latest.pt
 LINK_VARIANTS = ("main", "S2", "S3")
 SAMPLERS = ("rule_firing_half", "uniform")
 TIER2_VARIANTS = ("main", "run2", "run3")
 DEFAULT_TIER2_VARIANT = "main"                       # run lists, run configs and indexes written before S7d
+RETIRED_INDEX_COLUMNS = ("longest_train_stay", "q_value_bound")   # S7f: summaries written before S7f
 RUN_SETTING_COLUMNS = ["run_name", "experiment", "cql_alpha", "tier1_weight", "discount", "seed", "sampler",
                        "link_variant", "tier2_variant"]
 
@@ -158,16 +159,13 @@ def environment_record(device: str) -> dict:
 
 
 def write_run_config(run_dir: Path, run_settings: dict, config: dict, behaviour_policy_hashes: dict,
-                     device: str, sampler_summary: list[dict], longest_train_stay: int,
-                     q_value_bound: float) -> None:
+                     device: str, sampler_summary: list[dict]) -> None:
     """
     runs/<run_name>/run_config.yaml (Part 8): settings, train.yaml, input hashes, the sampler's slot
-    table, the divergence bound (T9) and the environment.
+    table and the environment.
     """
     record = {
         "run_settings": run_settings,
-        "longest_train_stay": int(longest_train_stay),
-        "q_value_bound": float(q_value_bound),
         "train_yaml": train_yaml_content(config),
         "sampler_summary": sampler_summary,
         "transitions_hashes": transitions_hashes(config),
@@ -243,6 +241,46 @@ def truncate_log_after_step(path: Path, last_step: int) -> None:
         writer.writerows(kept)
 
 
+def convert_train_log(path: Path, every: int) -> bool:
+    """
+    Rewrite train_metrics.csv at one row per `every` steps (S7f Part 5, F-D6); True if the file changed.
+
+    Each row is a mean over the steps since the previous row (the first:
+    since step 0; MetricWindow.log_row), so its weight is step - previous
+    step. A row belongs to the bucket ending at the next multiple of
+    `every` at or above its step. Every column except step becomes the
+    weighted mean of its bucket's rows (sum over the bucket = sum of
+    weight x row mean: author's derivation); step becomes the bucket end,
+    except for a last incomplete bucket (a run stopped by the NaN guard),
+    which keeps its own last step. A file whose rows are already one per
+    bucket is left untouched, so a second conversion changes nothing.
+    """
+    table = pd.read_csv(path)
+    if table.empty:
+        return False
+    table = table.sort_values('step', kind="stable").reset_index(drop=True)
+    steps = table['step'].to_numpy(dtype=np.int64)
+    weights = np.diff(steps, prepend=0).astype(np.float64)
+    buckets = -(-steps // every) * every
+    at_bucket_end = (steps == buckets) | (np.arange(len(steps)) == len(steps) - 1)
+    if len(np.unique(buckets)) == len(buckets) and at_bucket_end.all():
+        return False
+    value_columns = [column for column in table.columns if column != 'step']
+    rows = []
+    for bucket in np.unique(buckets):
+        members = buckets == bucket
+        bucket_weights = weights[members]
+        row = {"step": int(bucket) if steps[members][-1] == bucket else int(steps[members][-1])}
+        for column in value_columns:
+            values = table.loc[members, column].to_numpy(dtype=np.float64)
+            row[column] = float(np.sum(bucket_weights * values) / np.sum(bucket_weights))
+        rows.append(row)
+    temporary_path = path.with_name(path.name + ".tmp")
+    pd.DataFrame(rows, columns=list(table.columns)).to_csv(temporary_path, index=False)
+    temporary_path.replace(path)
+    return True
+
+
 # ---------------------------------------------------------------- runs index
 
 def _flatten_summary(summary: dict) -> dict:
@@ -265,13 +303,14 @@ def rebuild_runs_index(runs_dir: str | Path) -> pd.DataFrame:
     One row per run: the run settings, then the summary values (nested
     per-epsilon dicts flattened as <key>_<epsilon key>). A run finished
     before S7d has no tier2_variant in its summary: 'main' is filled in.
-    Returns the table.
+    The columns RETIRED_INDEX_COLUMNS of runs finished before S7f are
+    dropped (their run_summary.json files are not edited). Returns the table.
     """
     runs_dir = project_path(runs_dir)
     rows = [_flatten_summary(json.loads(path.read_text())) for path in sorted(runs_dir.glob("*/run_summary.json"))]
     index = pd.DataFrame(rows)
     if not index.empty:
-        index = with_tier2_variant(index)
+        index = with_tier2_variant(index).drop(columns=list(RETIRED_INDEX_COLUMNS), errors="ignore")
         leading = [column for column in RUN_SETTING_COLUMNS if column in index.columns]
         index = index[leading + [column for column in index.columns if column not in leading]]
     runs_dir.mkdir(parents=True, exist_ok=True)
